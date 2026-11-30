@@ -118,6 +118,27 @@ Every tool returns plain text; when no Zotero is connected you get a `zotero-not
 | ⚠️ `zotero_create_note` | Create a child note under an item and return the new note key (`html=true` means the text is already note HTML) |
 | ⚠️ `zotero_append_note` | Append text to an existing child note and return its updated character count (pass the note's own key, not its parent's) |
 
+## Assistant side panel (0.2.1+)
+
+A docked chat panel occupies the **far right** of the Zotero main window, so you can talk to the model while reading. Toggle it from the **`dsh-zotero`** menu (rightmost item in the menu bar, after Help) via **Show assistant panel / Hide assistant panel**; the choice persists in the `dsh-zotero.panelVisible` pref.
+
+From top to bottom:
+
+| Area | Behaviour |
+| --- | --- |
+| Session bar | Dropdown of existing sessions plus **＋ New chat**. On first open it runs `session.list`, creating a session via `session.create` when none is usable; the id persists to `dsh-zotero.sessionId` and is restored after a Zotero restart |
+| Context row | **📎 Attach current context** runs `capture()`: reader selection → reader document text → current PDF page text → selected-item summary (first hit wins). Staged as a chip, it is sent through `context.share` **before** the next `session.prompt` |
+| Message list | User / assistant bubbles; assistant text renders through a small built-in Markdown renderer (bold, inline and fenced code, ordered and unordered lists, http(s) links; `javascript:` links degrade to plain text). Streaming deltas arrive on `session/assistant-stream` events |
+| Approval cards | `question/requested` events render option cards whose answers go back through `respond`. Unrecognised `approval/*` events are **never faked** — the card asks you to handle the approval in the DSH web interface |
+| Composer | Enter sends, Shift+Enter inserts a newline; usable only while the bridge state is `ready`. While a turn runs the button becomes **Stop** → `session.cancel` |
+
+**Connection timing**: after rendering, the panel **waits for bridge state `ready` before sending the first `session.list`** (fixed in 0.3.6 — previously it was sent before the socket opened, refused, and timed out after ~30 s with no retry, leaving the session bar empty forever). While disconnected a banner reads “Disconnected; reconnecting…”, typed input survives, and a still-pending initialization is retried on the ready transition.
+
+**Visibility**: the panel docks at `#browser`, outside the tab deck, so switching reader/note tabs never hides it. Zotero's reader context pane overflows its squeezed `#appcontent` across the panel's rectangle; the panel paints above it with `z-index: 100` (Gecko applies z-index to XUL box flex items directly).
+
+> [!WARNING]
+> **Do not judge panel visibility from PrintWindow screenshots.** On this machine the PrintWindow output for the same Gecko window is **byte-identical across separate boots** (a cached compositor frame), so screenshots keep showing stale content. The reliable check is `elementFromPoint` at the panel's centre inside the document — it must return `dsh-zotero-panel-body` — or simply looking at the screen.
+
 ## Configuration
 
 DSH bundle configuration (the `config` of `dsh-zotero-bridge` in `dsh.profile.bundles`, or the `config` in the Loader patch):
@@ -161,9 +182,13 @@ DSH bundle configuration (the `config` of `dsh-zotero-bridge` in `dsh.profile.bu
 | --- | --- |
 | Tool returns `zotero-not-running: no Zotero is connected to the bridge` | Zotero is not running or the extension is not connected: start / restart Zotero and confirm `active: true` in `extensions.json` |
 | Beacon not on 43199 | The port is busy: the bridge logs a warning and tries the next port (`43199–43208`, ten candidates), and the extension probes all of them |
-| Extension source changes have no effect | The profile XPI is a stale copy: run `pnpm --filter dsh-zotero-extension run build` again, then reinstall with the distribution procedure above (or update via Install Add-on From File) |
+| Extension source changes have no effect | The profile XPI is a stale copy: run `pnpm --filter dsh-zotero-extension run build` again, then reinstall with the distribution procedure above (or update via Install Add-on From File). **A distribution update only applies when the version is strictly greater than the installed one** |
 | Zotero log shows `dsh-zotero: bridge did not accept hello within 5000ms` | The host was not reloaded after a bridge rebuild: re-enable `dsh-zotero-bridge` in the plugin manager |
 | A read-only client calling a write tool gets `bad-args` | Expected: the gateway refuses write tools, so nothing is half-executed |
+| Panel session bar stays empty / “Failed to load the session list” | The first `session.list` must go out after the bridge is `ready` (auto-waiting since 0.3.6). Confirm the menu reads “Connected”; a `session.list failed: RPC timed out` log means the XPI predates 0.3.6 |
+| Panel hidden behind the reader info pane | Should be fixed in 0.3.3+ (`z-index: 100`). Check the XPI version in `extensions.json` and reinstall |
+| `zotero_get_reader_text mode:page` reports `getTextContent is not a function` | Cross-compartment wrapping; 0.3.6+ unwraps PDF.js objects at every hop. Upgrade and reinstall the XPI |
+| Screenshots show no panel although `elementFromPoint` says it is there | PrintWindow returns a cached frame (see the warning above); trust the in-document probe or the screen |
 
 ## Development
 

@@ -116,6 +116,27 @@ Remove-Item -LiteralPath (Join-Path $zotero 'distribution') -Recurse -Force
 | ⚠️ `zotero_create_note` | 在条目下新建子笔记并返回新笔记 key（`html=true` 表示传入的是笔记 HTML） |
 | ⚠️ `zotero_append_note` | 向已有子笔记追加文本并返回更新后的字符数（传笔记自身的 key，而非父条目） |
 
+## 侧栏助手（0.2.1+）
+
+Zotero 主窗口**最右侧**有一个可停靠的聊天侧栏，边读文献边与模型对话。通过 `dsh-zotero` 菜单（菜单栏最右、「帮助」之后）的 **显示助手面板 / 隐藏助手面板** 切换，选择持久化在 `dsh-zotero.panelVisible` 偏好中。
+
+侧栏从上到下：
+
+| 区域 | 行为 |
+| --- | --- |
+| 会话栏 | 下拉选择已有会话 ＋ 「＋ 新对话」。首次打开自动 `session.list`，无可用会话则 `session.create`；会话 id 持久化到 `dsh-zotero.sessionId`，重启 Zotero 后恢复 |
+| 上下文条 | 「📎 附加当前上下文」调用 `capture()`：阅读器选区 → 阅读器文档文本 → 当前 PDF 页文本 → 选中条目摘要（按此优先级，取到即止）。暂存为 chip 后，**下一次发送前**经 `context.share` 注入会话，然后才发 `session.prompt` |
+| 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
+| 审批卡片 | `question/requested` 事件渲染选项卡片，点击经 `respond` 回传受理 / 取消。无法识别的 `approval/*` 事件**不伪造应答**，提示「请在 DSH 网页界面中处理此审批」 |
+| 输入框 | Enter 发送、Shift+Enter 换行；仅在桥状态 `ready` 时可用。生成中按钮变「停止」→ `session.cancel` |
+
+**连接时序**：侧栏渲染后**等待桥状态 `ready` 才发出首个 `session.list`**（0.3.6 修复：此前在 WebSocket 打开前发送会被拒绝并 30 秒超时，会话栏永远为空）。断线时顶部显示「连接已断开，正在重连…」，已输入的文字不丢失；重连成功后若初始化尚未完成会自动补发。
+
+**可见性说明**：面板停靠在 `#browser`（标签页层级之外），因此切换阅读器/笔记标签不会消失。阅读器右侧面板在 `#appcontent` 被挤窄时会向右溢出覆盖本面板区域——面板以 `z-index: 100` 绘制在其上（Gecko 对 XUL box 的 flex 子项直接生效）。
+
+> [!WARNING]
+> **不要用 PrintWindow 截图判断面板是否可见**：本机实测同一 Gecko 窗口跨多次重启的 PrintWindow 输出**字节级相同**（缓存的合成器帧），截图会一直显示旧内容。可靠判据是在文档内调用 `elementFromPoint(面板中心)`——返回 `dsh-zotero-panel-body` 即已绘制在最上层；或直接看屏幕。
+
 ## 配置
 
 DSH bundle 配置（`dsh.profile.bundles` 中 `dsh-zotero-bridge` 的 `config`，或 Loader patch 中的 `config`）：
@@ -159,9 +180,13 @@ DSH bundle 配置（`dsh.profile.bundles` 中 `dsh-zotero-bridge` 的 `config`�
 | --- | --- |
 | 工具返回 `zotero-not-running: no Zotero is connected to the bridge` | Zotero 未运行或扩展未连接：启动 / 重启 Zotero，并确认 `extensions.json` 中 `active: true` |
 | Beacon 不在 43199 | 端口被占用：桥接日志会 warn 并尝试下一个端口（共 `43199–43208` 十个候选），扩展会依次探测全部端口 |
-| 修改扩展源码后行为仍旧 | profile 里的 XPI 是旧副本：重新 `pnpm --filter dsh-zotero-extension run build`，再按上方 distribution 流程重装（或用界面 Install Add-on From File 更新） |
+| 修改扩展源码后行为仍旧 | profile 里的 XPI 是旧副本：重新 `pnpm --filter dsh-zotero-extension run build`，再按上方 distribution 流程重装（或用界面 Install Add-on From File 更新）。**注意 distribution 装更新要求版本严格大于已装版本**，升版本号后才会生效 |
 | Zotero 日志出现 `dsh-zotero: bridge did not accept hello within 5000ms` | 桥接重建后宿主未重新加载：在插件管理器中重新启用 `dsh-zotero-bridge` |
 | 只读客户端调用写工具得到 `bad-args` | 预期行为：写工具被网关拒绝，不会半途执行 |
+| 侧栏会话栏一直为空 / 提示加载会话列表失败 | 首个 `session.list` 必须在桥 `ready` 后发出（0.3.6 起自动等待）。确认菜单状态为「已连接」；若曾看到 `session.list failed: RPC timed out`，升级到 0.3.6+ |
+| 侧栏被阅读器信息面板盖住 | 应为 0.3.3+ 已修复（面板 `z-index: 100`）。确认 `extensions.json` 中 XPI 版本 ≥ 0.3.3 并重装 |
+| `zotero_get_reader_text mode:page` 报 `getTextContent is not a function` | 跨隔间包装问题，0.3.6 起在每一跳解包 PDF.js 对象。升级并重装 XPI |
+| 截图里看不到面板，但 `elementFromPoint` 说它在 | PrintWindow 返回缓存帧（见上方警告），以文档内探针或屏幕为准 |
 
 ## 开发
 
