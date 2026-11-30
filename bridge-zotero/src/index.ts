@@ -186,16 +186,18 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
     }
   }, 'dsh-zotero: tools')
 
-  // Optional system-prompt contribution: one short section telling the model
-  // the tools exist and how writes differ from reads. The service is not in
-  // `inject`, so a composition without it simply omits the section.
+  // The service is not in `inject`, so a composition without it simply omits
+  // the section. Bind the extracted method to its service instance: calling
+  // `section(...)` unbound would make `this` undefined inside the service and
+  // throw `Cannot read properties of undefined (reading 'layers')` on
+  // `this.layers.effect(...)` during activation.
   const systemPrompt = ctx.get('systemPrompt') as {
     section?: (section: { name: string; order: number; text: () => string }) => () => void
   } | undefined
-  // Capture the method in a const: the narrowing of an optional property does
-  // not survive into the effect's closure.
-  const section = systemPrompt?.section
-  if (typeof section === 'function') {
+  const section = typeof systemPrompt?.section === 'function'
+    ? systemPrompt.section.bind(systemPrompt)
+    : undefined
+  if (section !== undefined) {
     ctx.effect(() => section({
       name: 'tool:zotero',
       order: 108,

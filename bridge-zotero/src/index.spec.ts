@@ -72,8 +72,18 @@ function makeCtx(options: { host?: string; port?: number | undefined } = {}): Ha
   const spSections: SectionInput[] = []
   const spDisposers: ReturnType<typeof vi.fn>[] = []
 
+  // Model the production Service method: `section` reads `this.layers`. A
+  // regular function (not an arrow) preserves the real `this` contract, so
+  // extracting it unbound makes `this` undefined and throws the exact
+  // `Cannot read properties of undefined (reading 'layers')` the live host
+  // reported. `apply` must bind the method to this object.
   const systemPrompt = {
-    section: vi.fn((section: SectionInput) => {
+    layers: {},
+    section: vi.fn(function (this: unknown, section: SectionInput) {
+      const self = this as { layers?: unknown } | undefined
+      if (self?.layers === undefined) {
+        throw new TypeError("Cannot read properties of undefined (reading 'layers')")
+      }
       spSections.push(section)
       const dispose = vi.fn()
       spDisposers.push(dispose)
