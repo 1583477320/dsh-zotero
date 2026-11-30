@@ -309,6 +309,40 @@
       return null;
     }
 
+    /**
+     * Whether a mount record's elements are still in the live document.
+     *
+     * Zotero builds much of its main-window XUL lazily; a mount performed
+     * before `uiReadyPromise` can be silently detached when the host finishes
+     * constructing `#browser`'s children. `mount()`'s Map is an idempotency
+     * contract, not a liveness certificate — returning such a record would
+     * make the designed post-uiReady retry a no-op and leave the menu
+     * reporting a phantom panel. Gecko's `isConnected` is used when present;
+     * the parentNode walk is the fallback for older Gecko and for the
+     * unit-test double, which models the documentElement as `win.browser`'s
+     * ancestor.
+     *
+     * @param {object|null} record - one entry from the `mounted` Map.
+     * @returns {boolean} true when `record.panel` reaches the document root.
+     */
+    function isRecordAttached(record) {
+      if (!record || !record.panel) return false;
+      try {
+        if (typeof record.panel.isConnected === 'boolean') return record.panel.isConnected;
+      } catch (_error) {
+        // fall through to the walk
+      }
+      var document = record.document;
+      var node = record.panel;
+      var guard = 0;
+      while (node && guard < 256) {
+        if (document && (node === document || node === document.documentElement)) return true;
+        node = node.parentNode;
+        guard++;
+      }
+      return false;
+    }
+
     // -- width persistence (element attributes only; no pref) ---------------
 
     /**
@@ -527,7 +561,15 @@
       if (!window) return null;
 
       var existing = mounted.get(window);
-      if (existing) return existing;
+      if (existing) {
+        if (isRecordAttached(existing)) return existing;
+        // The host rebuilt its XUL and dropped our dynamically appended nodes.
+        // Discard the stale entry so this mount — and every later retry —
+        // builds and appends fresh nodes instead of reporting a phantom panel
+        // to the menu and to panel-ui.
+        mounted.delete(window);
+        log('dsh-zotero panel: mounted nodes were detached from the document; remounting');
+      }
 
       var document = window.document || fallbackDocument;
       if (!document || typeof document.createElement !== 'function') {
@@ -669,7 +711,9 @@
     function isVisible(window) {
       if (!window) return false;
       var record = mounted.get(window);
-      if (!record || !record.panel) return false;
+      // A detached record is not "shown": reading `collapsed` off an orphaned
+      // element would make the menu claim a panel the user cannot see.
+      if (!record || !record.panel || !isRecordAttached(record)) return false;
       return !isCollapsed(record.panel);
     }
 
@@ -686,7 +730,7 @@
     function setVisible(window, visible) {
       if (!window) return false;
       var record = mounted.get(window);
-      if (!record) return false;
+      if (!record || !isRecordAttached(record)) return false;
       var value = visible === true;
 
       try {
@@ -717,7 +761,10 @@
     function getBody(window) {
       if (!window) return null;
       var record = mounted.get(window);
-      if (!record || !record.body) return null;
+      // Handing panel-ui an orphaned body would mount the chat into a subtree
+      // nobody can see; null lets bootstrap's mountPanelUiForWindow retry
+      // after the shell has re-mounted onto the live document.
+      if (!record || !record.body || !isRecordAttached(record)) return null;
       return record.body;
     }
 

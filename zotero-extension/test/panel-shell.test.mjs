@@ -323,6 +323,60 @@ test('mount() appends splitter + panel as the last children of #browser', () => 
   assert.equal(win.itemPane.children.length, 0, 'info pane left untouched');
 });
 
+test('mount() recovers when the host detaches the panel nodes after an early mount', () => {
+  const ns = loadNs();
+  const { shell, logs } = createShell(ns);
+  const win = makeMainWindow();
+
+  // The early mount (startup step 5, before uiReady) succeeds and records.
+  const first = shell.mount(win);
+  assert.ok(first, 'early mount succeeds');
+  assert.equal(first.panel.parentNode, win.browser);
+
+  // Zotero finishes constructing its main-window XUL after uiReady and drops
+  // dynamically appended children; the Map now holds a stale record.
+  win.browser.removeChild(first.splitter);
+  win.browser.removeChild(first.panel);
+  assert.equal(first.panel.parentNode, null);
+
+  // The post-uiReady retry must validate liveness, not trust the Map.
+  const second = shell.mount(win);
+  assert.ok(second, 'retry remounts');
+  assert.notEqual(second.panel, first.panel, 'fresh nodes, not the detached ones');
+  assert.notEqual(second.splitter, first.splitter);
+  assert.equal(second.panel.parentNode, win.browser);
+  assert.equal(second.splitter.parentNode, win.browser);
+  assert.equal(shell.isVisible(win), true, 'live panel reports visible');
+  assert.ok(logs.some((line) => line.includes('detached')), 'recovery is logged');
+});
+
+test('mount() stays idempotent while the nodes remain attached', () => {
+  const ns = loadNs();
+  const { shell, logs } = createShell(ns);
+  const win = makeMainWindow();
+  const first = shell.mount(win);
+  const second = shell.mount(win);
+  assert.equal(second, first, 'same record while attached');
+  assert.equal(
+    win.browser.children.filter((child) => child.getAttribute('id') === 'dsh-zotero-panel').length,
+    1,
+    'no duplicate panel',
+  );
+  assert.ok(!logs.some((line) => line.includes('detached')));
+});
+
+test('isVisible()/getBody() refuse to speak for a detached record', () => {
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  const record = shell.mount(win);
+  win.browser.removeChild(record.panel);
+  win.browser.removeChild(record.splitter);
+  assert.equal(shell.isVisible(win), false, 'orphan is not "shown"');
+  assert.equal(shell.getBody(win), null, 'panel-ui must not mount into an orphan');
+  assert.equal(shell.setVisible(win, false), false, 'toggle cannot act on an orphan');
+});
+
 test('mount() builds a header (title + ×) and a body with a placeholder label', () => {
   const ns = loadNs();
   const { shell } = createShell(ns);
