@@ -285,6 +285,24 @@ export function isRecordLike(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Realm-safe AbortSignal shape check.
+ *
+ * `instanceof AbortSignal` binds the check to the calling realm's
+ * constructor; a Loader compartment or a worker can hold a perfectly valid
+ * host signal that fails it. The gateway enforces the real brand in its own
+ * realm, so this guard only needs the observable surface every consumer
+ * touches: a boolean `aborted` plus listener registration/removal.
+ * @param value - candidate signal.
+ * @returns true for anything that behaves like an AbortSignal.
+ */
+export function isAbortSignalLike(value: unknown): boolean {
+  return isRecordLike(value)
+    && typeof value.aborted === 'boolean'
+    && typeof value.addEventListener === 'function'
+    && typeof value.removeEventListener === 'function'
+}
+
+/**
  * Extract a thrown error's `details` object.
  *
  * Only a non-null, non-array object counts; a missing, `null`, array, or
@@ -431,7 +449,14 @@ function createPanelPeer(
   // `AbortSignal.any` throw a synchronous TypeError out of `events()`,
   // retiring the BridgeServer's pump instead of degrading to an empty
   // stream. Treat it exactly like a missing Peer.
-  if (!isRecordLike(created) || !(created.signal instanceof AbortSignal)) {
+  //
+  // Deliberately NOT `instanceof AbortSignal`: the Loader may evaluate this
+  // module inside a compartment whose `AbortSignal` is not the host realm's
+  // constructor, so an otherwise perfect host Peer would fail the brand check
+  // and disable every session RPC (`peer === undefined` -> not-found). The
+  // gateway validates the real brand itself, in its own realm; here the
+  // duck-typed shape is the honest cross-realm contract.
+  if (!isRecordLike(created) || !isAbortSignalLike(created.signal)) {
     logger?.warn('dsh-zotero: connection.createPeer returned a malformed Peer; panel session RPC disabled')
     return undefined
   }

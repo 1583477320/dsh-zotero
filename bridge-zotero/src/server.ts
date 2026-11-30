@@ -776,7 +776,7 @@ export class BridgeServer {
         t: 'rpc.result',
         id: frame.id,
         ok: false,
-        error: { code: 'not-found', message: 'session RPC is unavailable on this host' },
+        error: { code: 'not-found', message: 'session RPC is unavailable on this host (no adapter)' },
       })
       return
     }

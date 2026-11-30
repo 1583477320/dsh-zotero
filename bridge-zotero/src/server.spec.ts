@@ -829,7 +829,7 @@ describe('BridgeServer session channel', () => {
         t: 'rpc.result',
         id,
         ok: false,
-        error: { code: 'not-found', message: 'session RPC is unavailable on this host' },
+        error: { code: 'not-found', message: 'session RPC is unavailable on this host (no adapter)' },
       })
       expect(client.ws.readyState).toBe(WebSocket.OPEN)
       expect(harness.bridge.hasConnection()).toBe(true)

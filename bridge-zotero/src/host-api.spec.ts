@@ -34,6 +34,7 @@ import {
   createHostApi,
   createOwnerPrincipal,
   extractDetails,
+  isAbortSignalLike,
   isRecordLike,
   withAbort,
 } from './host-api.ts'
@@ -762,6 +763,58 @@ describe('events', () => {
     expect(wire.open).not.toHaveBeenCalled()
   })
 
+  it('accepts a Peer whose signal comes from a foreign realm (shape, not instanceof)', async () => {
+    // The live failure this guards: `created.signal instanceof AbortSignal`
+    // failed inside the Loader compartment even though the host's Peer was
+    // perfect, so `peer` was undefined and EVERY session RPC answered
+    // not-found. The gateway re-checks the brand in its own realm; this
+    // layer checks only the observable surface.
+    const { gateway, invoke } = fakeGateway(async () => ['s1'])
+    const connection = fakeConnection()
+    const foreignSignal = {
+      aborted: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    // Deliberately not this realm's AbortSignal — the whole point of the fixture.
+    expect(foreignSignal).not.toBeInstanceOf(AbortSignal)
+    connection.createPeer.mockImplementationOnce(() => ({
+      signal: foreignSignal,
+      principal: { kind: 'owner' },
+      interactions: 'answer',
+    } as unknown as HostPeerLike))
+    const { logger, warn } = fakeLogger()
+    const api = createHostApi({
+      gateway: { ...gateway, wireStream: fakeWire(() => streamOf([READY])).stream },
+      connection: connection.connection,
+      logger,
+    })
+
+    expect(warn).not.toHaveBeenCalled()
+    await expect(api.call(panelCall('session.list'))).resolves.toEqual({ ok: true, value: ['s1'] })
+    expect(invoke).toHaveBeenCalledOnce()
+    expect(invoke.mock.calls[0]![0]).toMatchObject({ peer: expect.objectContaining({ signal: foreignSignal }) })
+  })
+
+  it('still rejects a signal stub missing listener methods', async () => {
+    const { gateway } = fakeGateway(async () => undefined)
+    const connection = fakeConnection()
+    connection.createPeer.mockImplementationOnce(() => ({
+      // `aborted` alone is not enough: AbortSignal.any needs listeners.
+      signal: { aborted: false },
+      principal: { kind: 'owner' },
+      interactions: 'answer',
+    } as unknown as HostPeerLike))
+    const { logger, warn } = fakeLogger()
+    createHostApi({
+      gateway: { ...gateway, wireStream: fakeWire(() => streamOf([READY])).stream },
+      connection: connection.connection,
+      logger,
+    })
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn.mock.calls[0]![0]).toContain('malformed Peer')
+  })
+
   it('never subscribes to $events without the shared Fetch handler, logging info', async () => {
     // Without `createSharedFetchHandler` the adapter cannot settle a
     // waterfall, so it must not open `$events` at all: an unanswerable
@@ -1276,6 +1329,27 @@ describe('isRecordLike', () => {
     expect(isRecordLike(3)).toBe(false)
     expect(isRecordLike(true)).toBe(false)
     expect(isRecordLike(() => 1)).toBe(false)
+  })
+})
+
+describe('isAbortSignalLike', () => {
+  it('accepts this realm AbortSignal and foreign-realm lookalikes', () => {
+    expect(isAbortSignalLike(new AbortController().signal)).toBe(true)
+    expect(isAbortSignalLike({
+      aborted: false,
+      addEventListener() {},
+      removeEventListener() {},
+    })).toBe(true)
+  })
+
+  it('rejects anything missing a listener surface or the aborted boolean', () => {
+    expect(isAbortSignalLike(null)).toBe(false)
+    expect(isAbortSignalLike(undefined)).toBe(false)
+    expect(isAbortSignalLike({ aborted: false })).toBe(false)
+    expect(isAbortSignalLike({ aborted: 0, addEventListener() {}, removeEventListener() {} })).toBe(false)
+    expect(isAbortSignalLike({ aborted: false, addEventListener: 'x', removeEventListener() {} })).toBe(false)
+    expect(isAbortSignalLike([])).toBe(false)
+    expect(isAbortSignalLike('signal')).toBe(false)
   })
 })
 
