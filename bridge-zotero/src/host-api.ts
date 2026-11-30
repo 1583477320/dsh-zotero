@@ -399,26 +399,6 @@ function readWireStream(gateway: HostGateway): HostWireStream | undefined {
   }
 }
 
-/** Read `connection.createPeer` without letting a broken host composition throw. */
-function readCreatePeer(connection: HostConnection | undefined): HostConnection['createPeer'] {
-  try {
-    return connection?.createPeer
-  } catch {
-    return undefined
-  }
-}
-
-/** Read `connection.createSharedFetchHandler` without letting a broken host composition throw. */
-function readCreateSharedFetchHandler(
-  connection: HostConnection | undefined,
-): HostConnection['createSharedFetchHandler'] {
-  try {
-    return connection?.createSharedFetchHandler
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * Create the single Peer every panel call and stream speaks for.
  *
@@ -432,11 +412,15 @@ function createPanelPeer(
   connection: HostConnection | undefined,
   logger: HostLogger | undefined,
 ): HostPeerLike | undefined {
-  const createPeer = readCreatePeer(connection)
-  if (typeof createPeer !== 'function') return undefined
+  // Call the method ON the service, never as an extracted function: the
+  // Connection implementation reads `this.ctx`, so `createPeer(...)` with a
+  // detached receiver throws "Cannot read properties of undefined (reading
+  // 'ctx')" and silently disables every session RPC. This is the same
+  // receiver-loss class as extracting `systemPrompt.section` in index.ts.
+  if (connection === undefined || typeof connection.createPeer !== 'function') return undefined
   let created: HostPeerLike
   try {
-    created = createPeer({ principal: createOwnerPrincipal(), interactions: 'answer' })
+    created = connection.createPeer({ principal: createOwnerPrincipal(), interactions: 'answer' })
   } catch (error) {
     logger?.warn(`dsh-zotero: could not create panel Peer: ${unexpectedMessage(error)}`)
     return undefined
@@ -476,10 +460,11 @@ function createFetchHandler(
   connection: HostConnection | undefined,
   logger: HostLogger | undefined,
 ): HostFetchHandler | undefined {
-  const create = readCreateSharedFetchHandler(connection)
-  if (typeof create !== 'function') return undefined
+  // Same receiver requirement as createPanelPeer: call on the service so the
+  // implementation's `this` is intact.
+  if (connection === undefined || typeof connection.createSharedFetchHandler !== 'function') return undefined
   try {
-    return create('/api')
+    return connection.createSharedFetchHandler('/api')
   } catch (error) {
     logger?.warn(`dsh-zotero: could not create the panel Fetch handler: ${unexpectedMessage(error)}`)
     return undefined

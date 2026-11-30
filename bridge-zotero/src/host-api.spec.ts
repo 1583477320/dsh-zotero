@@ -382,6 +382,60 @@ describe('createHostApi', () => {
       interactions: 'answer',
     })
   })
+
+  it('calls createPeer ON the Connection service (receiver must survive)', () => {
+    // Live rc.1: extracting connection.createPeer and calling it detached
+    // threw "Cannot read properties of undefined (reading 'ctx')" and left
+    // peer undefined, so every session RPC answered not-found. The real
+    // implementation reads this.ctx; model that here.
+    const { gateway } = fakeGateway(async () => undefined)
+    const peer = fakePeer()
+    const marker = {}
+    const connection = {
+      createPeer(options: HostPeerOptions): HostPeerLike {
+        if ((this as unknown as { marker?: unknown }).marker !== marker) {
+          throw new TypeError("Cannot read properties of undefined (reading 'ctx')")
+        }
+        void options
+        return peer
+      },
+      marker,
+    }
+    const { logger, warn } = fakeLogger()
+    const api = createHostApi({ gateway, connection: connection as unknown as HostConnection, logger })
+
+    expect(warn).not.toHaveBeenCalled()
+    expect(typeof api.call).toBe('function')
+  })
+
+  it('calls createSharedFetchHandler ON the Connection service', () => {
+    // Same receiver contract for the waterfall answer path: a detached call
+    // would silently drop $events answering and break approval cards.
+    const { gateway } = fakeGateway(async () => undefined)
+    const wire = fakeWire(() => streamOf([READY]))
+    const marker = {}
+    const handler = scriptedFetch().handler
+    const connection = {
+      createPeer: vi.fn((_o: HostPeerOptions) => fakePeer()),
+      createSharedFetchHandler(channel: '/api'): HostFetchHandler {
+        if ((this as unknown as { marker?: unknown }).marker !== marker) {
+          throw new TypeError("Cannot read properties of undefined (reading 'ctx')")
+        }
+        expect(channel).toBe('/api')
+        return handler
+      },
+      marker,
+    }
+    const { logger, warn } = fakeLogger()
+    const api = createHostApi({
+      gateway: { ...gateway, wireStream: wire.stream },
+      connection: connection as unknown as HostConnection,
+      logger,
+    })
+
+    expect(warn).not.toHaveBeenCalled()
+    expect(typeof api.respond).toBe('function')
+  })
 })
 
 describe('call', () => {
