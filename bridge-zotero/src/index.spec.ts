@@ -18,8 +18,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { BEACON_PORTS, BRIDGE_CONFIG_PATH, BRIDGE_PATH } from './protocol.ts'
-import { BridgeServer } from './server.ts'
+import type { HostApi } from './host-api.ts'
+import { BridgeServer, type ContextInjectorLike } from './server.ts'
+import { ZoteroContextInjector } from './context-injector.ts'
 import { ZOTERO_TOOL_NAMES } from './tools.ts'
+import * as entry from './index.ts'
 import { apply as applyPlugin, Config, DEFAULT_CONFIG, inject, name } from './index.ts'
 
 /** One section handed to `systemPrompt.section`. */
@@ -55,6 +58,8 @@ interface Harness {
   logs: { level: 'info' | 'warn' | 'error'; message: string }[]
   spSections: SectionInput[]
   spDisposers: ReturnType<typeof vi.fn>[]
+  /** `ctx.on` subscriptions `apply` registered, for asserting entry wiring. */
+  listeners: { name: string; handler: (event: unknown) => unknown }[]
 }
 
 /**
@@ -62,7 +67,17 @@ interface Harness {
  * real fiber does) and records the returned disposer; an effect that yields
  * no function is a bug in `apply`, so it throws here.
  */
-function makeCtx(options: { host?: string; port?: number | undefined } = {}): Harness {
+function makeCtx(
+  options: {
+    host?: string
+    port?: number | undefined
+    /**
+     * Extra service lookup layered over the built-in `systemPrompt` stub, so
+     * tests can register fake `typertGateway`/`connection`/`agents` services.
+     */
+    get?: (key: string) => unknown
+  } = {},
+): Harness {
   const upgrades: WebUpgradeRoute[] = []
   const routes: WebRoute[] = []
   const toolDefs: ToolDefinition[] = []
@@ -71,6 +86,7 @@ function makeCtx(options: { host?: string; port?: number | undefined } = {}): Ha
   const logs: { level: 'info' | 'warn' | 'error'; message: string }[] = []
   const spSections: SectionInput[] = []
   const spDisposers: ReturnType<typeof vi.fn>[] = []
+  const listeners: { name: string; handler: (event: unknown) => unknown }[] = []
 
   // Model the production Service method: `section` reads `this.layers`. A
   // regular function (not an arrow) preserves the real `this` contract, so
@@ -113,8 +129,16 @@ function makeCtx(options: { host?: string; port?: number | undefined } = {}): Ha
         return dispose
       }),
     },
-    get: vi.fn((key: string) => (key === 'systemPrompt' ? systemPrompt : undefined)),
-    on: vi.fn(() => () => {}),
+    get: vi.fn((key: string) => {
+      // systemPrompt is always available; the optional `get` layer answers
+      // every other service name (returning undefined when unregistered).
+      if (key === 'systemPrompt') return systemPrompt
+      return options.get?.(key)
+    }),
+    on: vi.fn((service: string, handler: (event: unknown) => unknown) => {
+      listeners.push({ name: service, handler })
+      return () => {}
+    }),
     logger: {
       info: vi.fn((message: unknown) => { logs.push({ level: 'info', message: String(message) }) }),
       warn: vi.fn((message: unknown) => { logs.push({ level: 'warn', message: String(message) }) }),
@@ -133,7 +157,21 @@ function makeCtx(options: { host?: string; port?: number | undefined } = {}): Ha
     }),
   } as unknown as Context
 
-  return { ctx, upgrades, routes, toolDefs, toolDisposers, effects, logs, spSections, spDisposers }
+  return { ctx, upgrades, routes, toolDefs, toolDisposers, effects, logs, spSections, spDisposers, listeners }
+}
+
+/**
+ * Look up one entry export by name through the namespace object.
+ *
+ * P4 lands the `resolveHostApi`/`resolveContextInjector` helpers after these
+ * tests; reading them structurally keeps this spec type-checkable while the
+ * exports are still absent, and makes the red failure a plain assertion
+ * ("expected helper to be defined") instead of a module link error.
+ * @param key - export name.
+ * @returns the export, or undefined when it does not exist yet.
+ */
+function entryExport<T>(key: string): T | undefined {
+  return (entry as unknown as Record<string, unknown>)[key] as T | undefined
 }
 
 /** A minimal ServerResponse stub for invoking the config route handler. */
@@ -337,5 +375,211 @@ describe('apply', () => {
     expect(beaconClose).toHaveBeenCalledOnce()
     for (const dispose of harness.toolDisposers) expect(dispose).toHaveBeenCalledOnce()
     for (const dispose of harness.spDisposers) expect(dispose).toHaveBeenCalledOnce()
+  })
+})
+
+/** Logger shape `resolveHostApi` accepts (info for degrade, warn for failures). */
+type PanelLogger = { info(message: string): void; warn(message: string): void }
+
+describe('resolveHostApi', () => {
+  it('builds the host adapter when gateway and connection services are registered', async () => {
+    const resolve = entryExport<(
+      get: (key: string) => unknown,
+      logger: PanelLogger,
+    ) => HostApi | undefined>('resolveHostApi')
+    expect(resolve).toBeDefined()
+
+    const invoke = vi.fn(async (_request: { method: string }) => ({ ok: true, value: ['s1'] }))
+    const gateway = { invoke }
+    const connection = { createPeer: vi.fn(() => ({ close: vi.fn() })) }
+    const logger: PanelLogger = { info: vi.fn(), warn: vi.fn() }
+    const get = vi.fn((key: string): unknown => {
+      if (key === 'typertGateway') return gateway
+      if (key === 'connection') return connection
+      return undefined
+    })
+
+    const api = resolve!(get, logger)
+
+    expect(api).toBeDefined()
+    expect(logger.info).not.toHaveBeenCalled()
+    // Exercise the adapter so this proves createHostApi ran, not merely that
+    // the resolver returned a truthy value.
+    const result = await api!.call({
+      rpcId: 'r1',
+      method: 'session.list',
+      payload: { limit: 2 },
+      signal: new AbortController().signal,
+    })
+    expect(result).toEqual({ ok: true, value: ['s1'] })
+    expect(invoke).toHaveBeenCalledOnce()
+    expect(invoke.mock.calls[0]![0]).toMatchObject({
+      method: 'session.list',
+      params: { limit: 2 },
+      payload: { limit: 2 },
+    })
+  })
+
+  it('returns undefined when no gateway service is registered', () => {
+    const resolve = entryExport<(
+      get: (key: string) => unknown,
+      logger: PanelLogger,
+    ) => HostApi | undefined>('resolveHostApi')
+    expect(resolve).toBeDefined()
+
+    const logger: PanelLogger = { info: vi.fn(), warn: vi.fn() }
+    const get = vi.fn((_key: string): undefined => undefined)
+
+    expect(resolve!(get, logger)).toBeUndefined()
+    expect(get).toHaveBeenCalledWith('typertGateway')
+    expect(logger.info).toHaveBeenCalledWith(
+      'dsh-zotero: typertGateway unavailable; panel session RPC disabled',
+    )
+    expect(logger.warn).not.toHaveBeenCalled()
+  })
+
+  it('returns undefined for a malformed gateway whose invoke is not a function', () => {
+    const resolve = entryExport<(
+      get: (key: string) => unknown,
+      logger: PanelLogger,
+    ) => HostApi | undefined>('resolveHostApi')
+    expect(resolve).toBeDefined()
+
+    const logger: PanelLogger = { info: vi.fn(), warn: vi.fn() }
+    const get = (key: string): unknown => {
+      if (key === 'typertGateway') return { invoke: 'not-a-function', wireStream: {} }
+      if (key === 'connection') return {}
+      return undefined
+    }
+
+    expect(resolve!(get, logger)).toBeUndefined()
+    expect(logger.info).toHaveBeenCalledWith(
+      'dsh-zotero: typertGateway unavailable; panel session RPC disabled',
+    )
+  })
+
+  it('returns undefined when the connection service is missing', () => {
+    const resolve = entryExport<(
+      get: (key: string) => unknown,
+      logger: PanelLogger,
+    ) => HostApi | undefined>('resolveHostApi')
+    expect(resolve).toBeDefined()
+
+    const logger: PanelLogger = { info: vi.fn(), warn: vi.fn() }
+    const get = (key: string): unknown => (key === 'typertGateway' ? { invoke: vi.fn() } : undefined)
+
+    expect(resolve!(get, logger)).toBeUndefined()
+    expect(logger.info).toHaveBeenCalledWith(
+      'dsh-zotero: typertGateway unavailable; panel session RPC disabled',
+    )
+  })
+})
+
+describe('resolveContextInjector', () => {
+  /** Resolver signature, read structurally so this spec type-checks pre-P4. */
+  const resolveInjector = (): ((
+    get: (key: string) => unknown,
+    logger: { info(message: string): void },
+  ) => ContextInjectorLike | undefined) | undefined =>
+    entryExport<(
+      get: (key: string) => unknown,
+      logger: { info(message: string): void },
+    ) => ContextInjectorLike | undefined>('resolveContextInjector')
+
+  it('constructs the injector when an agents registry is registered', () => {
+    const resolve = resolveInjector()
+    expect(resolve).toBeDefined()
+
+    const agents = { get: vi.fn(() => undefined) }
+    const logger = { info: vi.fn() }
+    const get = (key: string): unknown => (key === 'agents' ? agents : undefined)
+
+    const injector = resolve!(get, logger)
+
+    expect(injector).toBeDefined()
+    expect(logger.info).not.toHaveBeenCalled()
+    // A session with no live Agent queues instead of throwing.
+    expect(injector!.inject('session-9', {
+      kind: 'manual',
+      title: 'Pasted note',
+      text: 'body',
+    })).toBe('queued')
+    expect(agents.get).toHaveBeenCalledWith('session-9')
+  })
+
+  it('returns undefined and logs when the agents service is absent', () => {
+    const resolve = resolveInjector()
+    expect(resolve).toBeDefined()
+
+    const logger = { info: vi.fn() }
+
+    expect(resolve!(() => undefined, logger)).toBeUndefined()
+    expect(logger.info).toHaveBeenCalledWith(
+      'dsh-zotero: agents service unavailable; context.share RPC disabled',
+    )
+  })
+
+  it('returns undefined when agents exposes no get lookup', () => {
+    const resolve = resolveInjector()
+    expect(resolve).toBeDefined()
+
+    const logger = { info: vi.fn() }
+    const get = (key: string): unknown => (key === 'agents' ? {} : undefined)
+
+    expect(resolve!(get, logger)).toBeUndefined()
+    expect(logger.info).toHaveBeenCalledWith(
+      'dsh-zotero: agents service unavailable; context.share RPC disabled',
+    )
+  })
+})
+
+describe('apply: session channel wiring', () => {
+  it('mounts the full tool path and degrades panel RPC when no gateway is registered', async () => {
+    const harness = makeCtx()
+
+    await applyPlugin(harness.ctx, new Config({ token: 'fixed-token' }))
+
+    // Tools, routes, and the beacon are unaffected by the missing session
+    // channel: a bare dsh-base profile still gets the whole Zotero tool path.
+    expect(harness.toolDefs).toHaveLength(12)
+    expect(harness.upgrades.map((route) => route.path)).toEqual([BRIDGE_PATH])
+    expect(harness.routes.map((route) => route.path)).toEqual([BRIDGE_CONFIG_PATH])
+    expect(beaconMock.start).toHaveBeenCalledOnce()
+    expect(harness.logs).toContainEqual({
+      level: 'info',
+      message: 'dsh-zotero: typertGateway unavailable; panel session RPC disabled',
+    })
+    expect(harness.logs).toContainEqual({
+      level: 'info',
+      message: 'dsh-zotero: agents service unavailable; context.share RPC disabled',
+    })
+    // No throw: every effect still owns a disposer.
+    for (const entry of harness.effects) expect(typeof entry.disposer).toBe('function')
+  })
+
+  it('wires the context injector and activates queued context at agent/created', async () => {
+    const activate = vi.spyOn(ZoteroContextInjector.prototype, 'activate')
+    const agents = { get: vi.fn(() => undefined) }
+    const harness = makeCtx({
+      get: (key: string): unknown => {
+        if (key === 'typertGateway') return { invoke: vi.fn(async () => ({ ok: true, value: [] })) }
+        if (key === 'connection') return { createPeer: vi.fn(() => ({ close: vi.fn() })) }
+        if (key === 'agents') return agents
+        return undefined
+      },
+    })
+
+    await applyPlugin(harness.ctx, new Config({ token: 'fixed-token' }))
+
+    expect(harness.effects.some((effect) => effect.label === 'dsh-zotero: context injector')).toBe(true)
+    const listener = harness.listeners.find((subscription) => subscription.name === 'agent/created')
+    expect(listener).toBeDefined()
+    // Both services were present, so nothing logged a degrade line.
+    expect(harness.logs.some((log) => log.message.includes('unavailable'))).toBe(false)
+
+    // P5 queues context for provisional sessions; only this boundary flushes it.
+    const agent = { id: 'agent-1' }
+    listener!.handler({ agent })
+    expect(activate).toHaveBeenCalledWith(agent)
   })
 })

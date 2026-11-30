@@ -17,6 +17,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -35,6 +36,14 @@ import {
   type DiscoveryBeacon,
 } from './discovery-beacon.ts'
 import { resolveToken } from './token.ts'
+import {
+  createHostApi,
+  isRecordLike,
+  type HostApi,
+  type HostConnection,
+  type HostGateway,
+} from './host-api.ts'
+import { ZoteroContextInjector } from './context-injector.ts'
 import { BridgeServer } from './server.ts'
 import { registerZoteroTools, ZOTERO_WRITE_TOOL_NAMES } from './tools.ts'
 
@@ -125,6 +134,25 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
 
   const tokenRes = await resolveToken(resolved.token)
 
+  // Session channel — OPTIONAL BY DESIGN. `inject` below names only
+  // `webServer` and `tools`: adding `typertGateway`/`connection` here would
+  // make this plugin PENDING (and therefore unloadable) in a composition
+  // without a gateway, while the Zotero tool path must work everywhere. The
+  // services are instead looked up through `ctx.get` — the same proven
+  // pattern this entry already uses for `systemPrompt`, and the one
+  // bridge-browser uses for `typertGateway`/`connection`. A missing or
+  // malformed service degrades with an info line; nothing throws.
+  const serviceGet = (key: string): unknown => ctx.get(key)
+  const api = resolveHostApi(serviceGet, {
+    info: (message: string) => { ctx.logger.info(message) },
+    warn: (message: string) => { ctx.logger.warn(message) },
+  })
+  // `context.share` is OUR RPC (the gateway has no such method), served by
+  // the server through the structural injector handle built here.
+  const contextInjector = resolveContextInjector(serviceGet, {
+    info: (message: string) => { ctx.logger.info(message) },
+  })
+
   const server = new BridgeServer({
     token: tokenRes.token,
     toolTimeoutMs: resolved.toolTimeoutMs,
@@ -134,6 +162,12 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
     // A client advertising readOnly is refused at the gateway for these five
     // names with `bad-args`, before anything reaches Zotero.
     readOnlyToolNames: ZOTERO_WRITE_TOOL_NAMES,
+    // exactOptionalPropertyTypes: OMIT optional keys instead of setting them
+    // to `undefined`, so the adapter value survives into the deps object.
+    ...(api === undefined ? {} : { api }),
+    ...(contextInjector === undefined ? {} : { contextInjector }),
+    // Session-channel diagnostics (pump stopped / stalled) reach the host log.
+    onWarn: (message: string) => { ctx.logger.warn(message) },
   })
 
   const upgradeRoute: WebUpgradeRoute = {
@@ -186,6 +220,17 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
     }
   }, 'dsh-zotero: tools')
 
+  // P5 queues context for sessions whose Agent does not exist yet; this is
+  // the Agent startup boundary that flushes that queue into the live Agent.
+  // Registered only when `agents` resolved — a bare profile simply never
+  // queues (context.share answers not-found instead).
+  if (contextInjector !== undefined) {
+    ctx.effect(
+      () => ctx.on('agent/created', ({ agent }) => { contextInjector.activate(agent) }),
+      'dsh-zotero: context injector',
+    )
+  }
+
   // The service is not in `inject`, so a composition without it simply omits
   // the section. Bind the extracted method to its service instance: calling
   // `section(...)` unbound would make `this` undefined inside the service and
@@ -204,7 +249,9 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
       text: () => "A Zotero bridge may be connected. Use zotero_get_selected / zotero_search_items to read the user's "
         + 'library and zotero_get_reader_text for the open document; write tools (zotero_create_item, zotero_update_item, '
         + 'zotero_add_tag, zotero_create_note, zotero_append_note) modify the live library. '
-        + 'Never assume library content you have not read.',
+        + 'Never assume library content you have not read.'
+        + ' When the in-Zotero side panel is open, its conversation uses the same session and tools; '
+        + 'attach library context from the panel to ground answers.',
     }), 'dsh-zotero: system prompt')
   }
 
@@ -214,6 +261,76 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
       : `zotero bridge: token from ${tokenRes.file}`,
   )
   ctx.logger.info('zotero bridge: listening on ' + BRIDGE_PATH)
+}
+
+/**
+ * Resolve the optional panel session adapter from the host's services.
+ *
+ * `inject` deliberately names only `webServer` and `tools`: adding
+ * `typertGateway` would make this plugin PENDING (and therefore unloadable)
+ * in a composition without a gateway, while the tool path must work
+ * everywhere. Services are looked up through `ctx.get` instead — the same
+ * proven pattern this entry already uses for `systemPrompt`, and the one
+ * bridge-browser uses for `typertGateway`/`connection`.
+ *
+ * Both services must be present and the gateway must duck-type `invoke` as a
+ * function; anything else logs an info line and returns `undefined`, so
+ * `rpc`/`respond` degrade to `not-found` while tools keep working. No gateway
+ * package is imported — the adapter is built structurally by
+ * `createHostApi`, which already normalizes every throw into a value.
+ *
+ * @param get - service lookup (production passes `ctx.get`).
+ * @param logger - info for the degrade line, warn for adapter failures.
+ * @returns the bound adapter, or `undefined` when the host cannot serve it.
+ */
+export function resolveHostApi(
+  get: (key: string) => unknown,
+  logger: { info(message: string): void; warn(message: string): void },
+): HostApi | undefined {
+  const gateway = get('typertGateway')
+  const connection = get('connection')
+  if (!isRecordLike(gateway) || typeof gateway.invoke !== 'function' || !isRecordLike(connection)) {
+    logger.info('dsh-zotero: typertGateway unavailable; panel session RPC disabled')
+    return undefined
+  }
+  // Structural duck-typing: the concrete gateway/connection types live in DSH
+  // packages this plugin must not bind to at runtime. `isRecordLike` proved
+  // the object shapes and the `invoke` check proved the callable member;
+  // `createHostApi` reads the remaining members defensively and wraps every
+  // gateway call, so a partial host degrades inside the adapter.
+  return createHostApi({
+    gateway: gateway as unknown as HostGateway,
+    connection: connection as unknown as HostConnection,
+    logger,
+  })
+}
+
+/**
+ * Resolve the optional DSH-side Zotero context injector.
+ *
+ * `context.share` is served by the BridgeServer through a structural
+ * `ContextInjectorLike`; only this entry can construct the concrete
+ * `ZoteroContextInjector`, because only it can see the `agents` registry.
+ * When `agents` is absent (bare profile, reduced host, unit fake) the helper
+ * logs an info line and returns `undefined`, and `context.share` answers
+ * `not-found` while every other RPC and all twelve tools keep working.
+ *
+ * @param get - service lookup (production passes `ctx.get`).
+ * @param logger - info for the degrade line.
+ * @returns the injector, or `undefined` when no usable registry is present.
+ */
+export function resolveContextInjector(
+  get: (key: string) => unknown,
+  logger: { info(message: string): void },
+): ZoteroContextInjector | undefined {
+  const agents = get('agents')
+  if (!isRecordLike(agents) || typeof agents.get !== 'function') {
+    logger.info('dsh-zotero: agents service unavailable; context.share RPC disabled')
+    return undefined
+  }
+  // The registry's `get` is the only member the injector needs; the cast is
+  // structural (its own tests supply the same minimal lookup).
+  return new ZoteroContextInjector(agents as unknown as Pick<AgentRegistry, 'get'>)
 }
 
 /**

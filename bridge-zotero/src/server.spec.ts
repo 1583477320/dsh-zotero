@@ -12,8 +12,9 @@
 
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 import WebSocket from 'ws'
+import type { HostApi, HostEventFrame } from './host-api.ts'
 import {
   BRIDGE_PATH,
   isServerFrame,
@@ -23,7 +24,13 @@ import {
   type ServerFrame,
   type ToolErrorCode,
 } from './protocol.ts'
-import { BridgeServer, BridgeToolError, isLoopbackOrigin, messageToText } from './server.ts'
+import {
+  BridgeServer,
+  BridgeToolError,
+  isLoopbackOrigin,
+  messageToText,
+  type ContextInjectorLike,
+} from './server.ts'
 
 /** The configured bearer token every hello must present. */
 const TOKEN = 'deadbeefdeadbeefdeadbeefdeadbeef'
@@ -149,8 +156,12 @@ function connect(url: string, options: ConnectOptions = {}): Promise<Client> {
   })
 }
 
-/** Send one client frame as JSON text. */
-function send(ws: WebSocket, frame: ClientFrame): void {
+/**
+ * Send one frame as JSON text. The parameter is widened beyond
+ * {@link ClientFrame} because one regression case deliberately makes the
+ * client speak a SERVER vocabulary frame (`tool.call`) at the server.
+ */
+function send(ws: WebSocket, frame: ClientFrame | ServerFrame): void {
   ws.send(JSON.stringify(frame))
 }
 
@@ -208,6 +219,63 @@ function firstToolCall(frames: ServerFrame[]): Extract<ServerFrame, { t: 'tool.c
   const call = toolCalls(frames)[0]
   if (call === undefined) throw new Error('expected a tool.call frame')
   return call
+}
+
+const eventFrames = (frames: ServerFrame[]): Extract<ServerFrame, { t: 'event' }>[] =>
+  frames.filter((frame): frame is Extract<ServerFrame, { t: 'event' }> => frame.t === 'event')
+
+const rpcResults = (frames: ServerFrame[]): Extract<ServerFrame, { t: 'rpc.result' }>[] =>
+  frames.filter((frame): frame is Extract<ServerFrame, { t: 'rpc.result' }> => frame.t === 'rpc.result')
+
+const respondResults = (frames: ServerFrame[]): Extract<ServerFrame, { t: 'respond.result' }>[] =>
+  frames.filter((frame): frame is Extract<ServerFrame, { t: 'respond.result' }> => frame.t === 'respond.result')
+
+/** The reply for one client rpc id, or throw — keeps the assertion sites short. */
+function rpcResultFor(frames: ServerFrame[], id: string): Extract<ServerFrame, { t: 'rpc.result' }> {
+  const reply = rpcResults(frames).find((frame) => frame.id === id)
+  if (reply === undefined) throw new Error(`expected rpc.result for id ${id}`)
+  return reply
+}
+
+/** The reply for one client respond id, or throw. */
+function respondResultFor(frames: ServerFrame[], id: string): Extract<ServerFrame, { t: 'respond.result' }> {
+  const reply = respondResults(frames).find((frame) => frame.id === id)
+  if (reply === undefined) throw new Error(`expected respond.result for id ${id}`)
+  return reply
+}
+
+/**
+ * Default host behavior for {@link makeApi}: succeed with `undefined`, accept
+ * every answer, and yield no events. Each is annotated with the real
+ * {@link HostApi} signature so object literals inside get contextual typing
+ * (`ok: true` stays a literal instead of widening to `boolean`).
+ */
+const DEFAULT_CALL: HostApi['call'] = async () => ({ ok: true, value: undefined })
+const DEFAULT_RESPOND: HostApi['respond'] = async () => ({ accepted: true })
+const NO_EVENTS: HostApi['events'] = async function* () {}
+
+/** A vi.fn-backed {@link HostApi} double plus direct handles on its spies. */
+interface FakeApi {
+  readonly api: HostApi
+  readonly call: Mock<HostApi['call']>
+  readonly respond: Mock<HostApi['respond']>
+  readonly events: Mock<HostApi['events']>
+}
+
+/**
+ * Build a fake host api. Every collaborator is a `vi.fn`, so tests can both
+ * stub a behavior (`events` yielding, `call` throwing) and assert what the
+ * server forwarded (ids, payloads, abort signals).
+ * @param overrides - per-method implementations to install.
+ * @returns the fake and its spies.
+ */
+function makeApi(
+  overrides: Partial<Pick<HostApi, 'call' | 'respond' | 'events'>> = {},
+): FakeApi {
+  const call = vi.fn<HostApi['call']>(overrides.call ?? DEFAULT_CALL)
+  const respond = vi.fn<HostApi['respond']>(overrides.respond ?? DEFAULT_RESPOND)
+  const events = vi.fn<HostApi['events']>(overrides.events ?? NO_EVENTS)
+  return { api: { call, respond, events }, call, respond, events }
 }
 
 const harnesses: Harness[] = []
@@ -648,5 +716,658 @@ describe('BridgeServer liveness and teardown', () => {
     expect(client.ws.readyState).toBe(WebSocket.OPEN)
     expect(harness.bridge.hasConnection()).toBe(true)
     closeQuietly(client.ws)
+  })
+})
+
+/**
+ * Task P3: the session channel layered on top of tool dispatch — panel
+ * `rpc`/`respond` round trips through a fake {@link HostApi}, the server-push
+ * event pump, bounded teardown, and the server-local `context.share` RPC.
+ *
+ * Every case authenticates with the small default timings from
+ * {@link startBridge} (hello 300ms / ping 150ms) and auto-answers ping, so
+ * the liveness cadence can never race a slower assertion.
+ */
+describe('BridgeServer session channel', () => {
+  describe('panel rpc', () => {
+    it('round-trips a panel rpc through the host api and echoes the client id', async () => {
+      const fake = makeApi({
+        call: async (_call) => ({ ok: true, value: { sessions: [{ id: 's1' }] } }),
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'rpc-client-1'
+      send(client.ws, { t: 'rpc', id, method: 'session.list', payload: { limit: 3 } })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      // Correlation: the reply carries the CLIENT's id, not a minted uuid.
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: true,
+        result: { sessions: [{ id: 's1' }] },
+      })
+      expect(fake.call).toHaveBeenCalledOnce()
+      const forwarded = fake.call.mock.calls[0]![0]
+      expect(forwarded.rpcId).toBe(id)
+      expect(forwarded.method).toBe('session.list')
+      expect(forwarded.payload).toEqual({ limit: 3 })
+      expect(forwarded.signal).toBeInstanceOf(AbortSignal)
+      expect(forwarded.signal.aborted).toBe(false)
+      closeQuietly(client.ws)
+    })
+
+    it('forwards a host rpc failure as rpc.result error without closing the socket', async () => {
+      const fake = makeApi({
+        call: async (_call) => ({ ok: false, error: { code: 'denied', message: 'no', details: {} } }),
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'rpc-denied'
+      send(client.ws, { t: 'rpc', id, method: 'session.create', payload: {} })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'denied', message: 'no' },
+      })
+      // A rejected call is a value, never a protocol violation.
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('answers internal when api.call throws, keeping the socket open', async () => {
+      const fake = makeApi({
+        call: () => { throw new Error('gateway exploded') },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'rpc-throw'
+      send(client.ws, { t: 'rpc', id, method: 'session.list', payload: {} })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'internal', message: 'gateway exploded' },
+      })
+      // The throw was contained: no error frame, no close.
+      expect(errorFrames(client.frames)).toEqual([])
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('degrades rpc to not-found when the server was built without an api', async () => {
+      const harness = await startBridge()
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'rpc-no-api'
+      send(client.ws, { t: 'rpc', id, method: 'session.create', payload: { title: 'x' } })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'not-found', message: 'session RPC is unavailable on this host' },
+      })
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('forwards a non-whitelisted method exactly as the host api reports it', async () => {
+      // The server does NOT re-validate the whitelist: the fake api is the
+      // authority, and its answer (however unusual) must reach the client.
+      const fake = makeApi({
+        call: async (_call) => ({
+          ok: false,
+          error: { code: 'not-found', message: 'evil.doThings is unavailable', details: { method: 'evil.doThings' } },
+        }),
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'rpc-unknown-method'
+      send(client.ws, { t: 'rpc', id, method: 'evil.doThings', payload: { a: 1 } })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'not-found', message: 'evil.doThings is unavailable' },
+      })
+      expect(fake.call.mock.calls[0]![0].method).toBe('evil.doThings')
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      closeQuietly(client.ws)
+    })
+  })
+
+  describe('panel respond', () => {
+    it('delivers a panel answer through the host api and echoes the client id', async () => {
+      const fake = makeApi({ respond: async () => ({ accepted: true }) })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'resp-1'
+      const answer = { ok: true, value: { choice: 'approve' } } as const
+      send(client.ws, { t: 'respond', id, rpcId: 'evt-9', result: answer })
+      await waitFor(() => respondResults(client.frames).length === 1)
+
+      expect(respondResultFor(client.frames, id)).toEqual({
+        t: 'respond.result',
+        id,
+        ok: true,
+        result: { accepted: true },
+      })
+      expect(fake.respond).toHaveBeenCalledOnce()
+      const [rpcId, result, signal] = fake.respond.mock.calls[0]!
+      expect(rpcId).toBe('evt-9')
+      expect(result).toEqual(answer)
+      expect(signal).toBeInstanceOf(AbortSignal)
+      closeQuietly(client.ws)
+    })
+
+    it('degrades respond to not-found when the server was built without an api', async () => {
+      const harness = await startBridge()
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'resp-no-api'
+      send(client.ws, { t: 'respond', id, rpcId: 'evt-1', result: { ok: true } })
+      await waitFor(() => respondResults(client.frames).length === 1)
+
+      expect(respondResultFor(client.frames, id)).toEqual({
+        t: 'respond.result',
+        id,
+        ok: false,
+        error: { code: 'not-found', message: 'session respond is unavailable on this host' },
+      })
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      closeQuietly(client.ws)
+    })
+
+    it('answers internal when api.respond throws, keeping the socket open', async () => {
+      const fake = makeApi({
+        respond: async () => { throw new Error('peer gone') },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'resp-throw'
+      send(client.ws, { t: 'respond', id, rpcId: 'evt-2', result: { ok: true } })
+      await waitFor(() => respondResults(client.frames).length === 1)
+
+      expect(respondResultFor(client.frames, id)).toEqual({
+        t: 'respond.result',
+        id,
+        ok: false,
+        error: { code: 'internal', message: 'peer gone' },
+      })
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('accepts a client ok:false answer and forwards the failure result unchanged', async () => {
+      const fake = makeApi()
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      // A rejection of an approval card is a legitimate answer, not a
+      // protocol error: the server must hand the failure to the host as-is.
+      const failure = {
+        ok: false as const,
+        error: { code: 'rejected', message: 'user said no', details: { reason: 'nope' } },
+      }
+      const id = 'resp-failure'
+      send(client.ws, { t: 'respond', id, rpcId: 'evt-7', result: failure })
+      await waitFor(() => respondResults(client.frames).length === 1)
+
+      expect(respondResultFor(client.frames, id)).toEqual({
+        t: 'respond.result',
+        id,
+        ok: true,
+        result: { accepted: true },
+      })
+      expect(fake.respond.mock.calls[0]![1]).toEqual(failure)
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      closeQuietly(client.ws)
+    })
+  })
+
+  describe('event pump', () => {
+    it('forwards every host event in order with the exact rpcId/method/payload', async () => {
+      const fake = makeApi({
+        events: async function* (): AsyncGenerator<HostEventFrame> {
+          yield { rpcId: 'e1', method: 'session.prompt', payload: { delta: 'Hel' } }
+          yield { rpcId: 'e1', method: 'session.prompt', payload: { delta: 'lo' } }
+        },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      await waitFor(() => eventFrames(client.frames).length === 2, 1_000)
+      expect(eventFrames(client.frames)).toEqual([
+        { t: 'event', frame: { rpcId: 'e1', method: 'session.prompt', payload: { delta: 'Hel' } } },
+        { t: 'event', frame: { rpcId: 'e1', method: 'session.prompt', payload: { delta: 'lo' } } },
+      ])
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      closeQuietly(client.ws)
+    })
+
+    it('emits no events and no crash when the server has no api', async () => {
+      const harness = await startBridge()
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      await delay(150)
+      expect(eventFrames(client.frames)).toEqual([])
+      expect(errorFrames(client.frames)).toEqual([])
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('retires a pump whose event source throws, warning once without killing the connection', async () => {
+      const onWarn = vi.fn()
+      const rejections: unknown[] = []
+      const onUnhandled = (reason: unknown): void => { rejections.push(reason) }
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        const fake = makeApi({
+          events: async function* (): AsyncGenerator<HostEventFrame> {
+            throw new Error('stream broke')
+          },
+        })
+        const harness = await startBridge({ api: fake.api, onWarn })
+        harnesses.push(harness)
+        const client = await connect(harness.url, { pongOnPing: true })
+        openedClients.push(client)
+        await authenticate(client)
+
+        await waitFor(() => onWarn.mock.calls.length === 1, 1_000)
+        expect(String(onWarn.mock.calls[0]?.[0])).toContain('stream broke')
+        // One macrotask later: nothing escaped the pump's catch.
+        await delay(50)
+        expect(rejections).toEqual([])
+        expect(errorFrames(client.frames)).toEqual([])
+        expect(client.ws.readyState).toBe(WebSocket.OPEN)
+        expect(harness.bridge.hasConnection()).toBe(true)
+        closeQuietly(client.ws)
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    })
+
+    it('stops the event pump when the socket closes on its own', async () => {
+      let stopped = false
+      const fake = makeApi({
+        events: async function* (signal: AbortSignal): AsyncGenerator<HostEventFrame> {
+          try {
+            while (true) {
+              await delay(10)
+              if (signal.aborted) return
+              yield { rpcId: 'e', method: 'session.prompt', payload: { n: 1 } }
+            }
+          } finally {
+            stopped = true
+          }
+        },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+      await waitFor(() => eventFrames(client.frames).length >= 1)
+
+      client.ws.close()
+      await waitFor(() => stopped === true, 1_000)
+      await waitFor(() => harness.bridge.hasConnection() === false, 1_000)
+    })
+
+    it('aborts and retires the replaced connection before the newcomer receives events', async () => {
+      let firstStopped = false
+      let generation = 0
+      const fake = makeApi({
+        events: async function* (signal: AbortSignal): AsyncGenerator<HostEventFrame> {
+          const slot = generation
+          generation += 1
+          if (slot === 0) {
+            // Connection A: a repeating source that honours its abort signal.
+            try {
+              while (true) {
+                await delay(10)
+                if (signal.aborted) return
+                yield { rpcId: 'a-1', method: 'session.prompt', payload: { from: 'A' } }
+              }
+            } finally {
+              firstStopped = true
+            }
+          }
+          // Connection B: a single frame after a tick.
+          await delay(5)
+          yield { rpcId: 'b-1', method: 'session.prompt', payload: { from: 'B' } }
+        },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const first = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(first)
+      await authenticate(first)
+      await waitFor(() => fake.events.mock.calls.length === 1)
+      const signalA = fake.events.mock.calls[0]![0]
+      expect(signalA.aborted).toBe(false)
+      await waitFor(() => eventFrames(first.frames).length >= 1)
+
+      const second = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(second)
+      await authenticate(second)
+
+      // Handover contract: abort first, pump ends, THEN the old socket closes.
+      await waitFor(() => signalA.aborted === true, 1_000)
+      await waitFor(() => firstStopped === true, 1_000)
+      await waitFor(() => first.ws.readyState === WebSocket.CLOSED, 1_000)
+      await waitFor(() => eventFrames(second.frames).length >= 1, 1_000)
+
+      const countAfterHandover = eventFrames(first.frames).length
+      await delay(60)
+      expect(eventFrames(first.frames).length).toBe(countAfterHandover)
+      expect(eventFrames(second.frames).map((frame) => frame.frame.rpcId)).toEqual(['b-1'])
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(second.ws)
+    })
+
+    it('close() returns within the bounded pump wait when the event source never stops', async () => {
+      const onWarn = vi.fn()
+      const fake = makeApi({
+        events: async function* (): AsyncGenerator<HostEventFrame> {
+          // Parked in next() forever: ignores the abort signal entirely.
+          await new Promise<void>(() => {})
+        },
+      })
+      const harness = await startBridge({ api: fake.api, onWarn })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+      // Without this the test would pass vacuously on a server that never
+      // started a pump at all.
+      expect(fake.events).toHaveBeenCalledOnce()
+
+      const startedAt = Date.now()
+      await harness.bridge.close()
+      const elapsed = Date.now() - startedAt
+
+      expect(elapsed).toBeLessThan(1_500)
+      expect(harness.bridge.hasConnection()).toBe(false)
+      await waitFor(() => client.ws.readyState === WebSocket.CLOSED, 500)
+    })
+  })
+
+  describe('context.share', () => {
+    it('handles context.share server-side, mapping only {kind,title,text} to the injector', async () => {
+      const inject = vi.fn<ContextInjectorLike['inject']>(() => 'queued')
+      const fake = makeApi()
+      const harness = await startBridge({ api: fake.api, contextInjector: { inject } })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'cs-1'
+      send(client.ws, {
+        t: 'rpc',
+        id,
+        method: 'context.share',
+        payload: {
+          sessionId: 'session-42',
+          context: {
+            kind: 'selection',
+            title: 'Attention Is All You Need',
+            text: 'Abstract: We propose the Transformer.',
+            // P5 flagged this: excess fields must never reach the injector.
+            items: ['should', 'be', 'dropped'],
+            nested: { keep: false },
+          },
+          extraTopLevel: 'also dropped',
+        },
+      })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: true,
+        result: { outcome: 'queued' },
+      })
+      expect(inject).toHaveBeenCalledOnce()
+      expect(inject).toHaveBeenCalledWith('session-42', {
+        kind: 'selection',
+        title: 'Attention Is All You Need',
+        text: 'Abstract: We propose the Transformer.',
+      })
+      closeQuietly(client.ws)
+    })
+
+    it('rejects malformed context.share payloads with bad-args before calling the injector', async () => {
+      const inject = vi.fn<ContextInjectorLike['inject']>(() => 'queued')
+      const harness = await startBridge({ contextInjector: { inject } })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const malformed: { id: string; payload: unknown }[] = [
+        { id: 'cs-bad-1', payload: { context: { kind: 'reader', title: 'T', text: 'body' } } },
+        { id: 'cs-bad-2', payload: { sessionId: 's', context: { kind: 'image', title: 'T', text: 'body' } } },
+        { id: 'cs-bad-3', payload: { sessionId: 's', context: { kind: 'manual', title: 'T', text: '   ' } } },
+      ]
+      for (const entry of malformed) {
+        send(client.ws, { t: 'rpc', id: entry.id, method: 'context.share', payload: entry.payload })
+      }
+      await waitFor(() => malformed.every(
+        (entry) => rpcResults(client.frames).some((reply) => reply.id === entry.id),
+      ))
+
+      for (const entry of malformed) {
+        expect(rpcResultFor(client.frames, entry.id)).toEqual({
+          t: 'rpc.result',
+          id: entry.id,
+          ok: false,
+          error: {
+            code: 'bad-args',
+            message: 'context.share requires {sessionId, context:{kind,title,text}}',
+          },
+        })
+      }
+      expect(inject).not.toHaveBeenCalled()
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      closeQuietly(client.ws)
+    })
+
+    it('answers context.share not-found when the host has no context injector', async () => {
+      const fake = makeApi({ call: async () => ({ ok: true, value: { unexpected: true } }) })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'cs-no-injector'
+      send(client.ws, {
+        t: 'rpc',
+        id,
+        method: 'context.share',
+        payload: { sessionId: 's', context: { kind: 'manual', title: 'T', text: 'body' } },
+      })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'not-found', message: 'context injection is unavailable on this host' },
+      })
+      closeQuietly(client.ws)
+    })
+
+    it('answers internal when the context injector throws, keeping the socket open', async () => {
+      const inject = vi.fn<ContextInjectorLike['inject']>(() => {
+        throw new Error('agent registry down')
+      })
+      const harness = await startBridge({ contextInjector: { inject } })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'cs-throw'
+      send(client.ws, {
+        t: 'rpc',
+        id,
+        method: 'context.share',
+        payload: { sessionId: 's', context: { kind: 'reader', title: 'T', text: 'body' } },
+      })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: false,
+        error: { code: 'internal', message: 'agent registry down' },
+      })
+      expect(errorFrames(client.frames)).toEqual([])
+      expect(client.ws.readyState).toBe(WebSocket.OPEN)
+      expect(harness.bridge.hasConnection()).toBe(true)
+      closeQuietly(client.ws)
+    })
+
+    it('never forwards context.share to the gateway api', async () => {
+      const fake = makeApi({ call: async () => ({ ok: true, value: 'gateway-should-not-run' }) })
+      const inject = vi.fn<ContextInjectorLike['inject']>(() => 'injected')
+      const harness = await startBridge({ api: fake.api, contextInjector: { inject } })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const id = 'cs-local-only'
+      send(client.ws, {
+        t: 'rpc',
+        id,
+        method: 'context.share',
+        payload: { sessionId: 's', context: { kind: 'manual', title: 'T', text: 'body' } },
+      })
+      await waitFor(() => rpcResults(client.frames).length === 1)
+
+      expect(rpcResultFor(client.frames, id)).toEqual({
+        t: 'rpc.result',
+        id,
+        ok: true,
+        result: { outcome: 'injected' },
+      })
+      expect(fake.call).not.toHaveBeenCalled()
+      closeQuietly(client.ws)
+    })
+  })
+
+  describe('regression isolation', () => {
+    it('still protocol-errors and closes on a client-sent tool.call', async () => {
+      const harness = await startBridge()
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      send(client.ws, {
+        t: 'tool.call',
+        id: 'sneaky',
+        name: 'zotero_get_selected',
+        args: {},
+        expiresAt: Date.now() + 1_000,
+      } satisfies ServerFrame)
+      await waitFor(() => errorFrames(client.frames).some((frame) => frame.code === 'protocol-error'), 1_000)
+      await waitFor(() => client.ws.readyState === WebSocket.CLOSED, 1_000)
+      await waitFor(() => harness.bridge.hasConnection() === false, 1_000)
+      expect(harness.bridge.clientCaps()).toBeUndefined()
+    })
+
+    it('isolates an in-flight rpc from a concurrent tool call', async () => {
+      const fake = makeApi({
+        call: async () => {
+          await delay(30)
+          return { ok: true, value: { sessions: [] } }
+        },
+      })
+      const harness = await startBridge({ api: fake.api })
+      harnesses.push(harness)
+      const client = await connect(harness.url, { pongOnPing: true })
+      openedClients.push(client)
+      await authenticate(client)
+
+      const rpcId = 'rpc-concurrent'
+      send(client.ws, { t: 'rpc', id: rpcId, method: 'session.list', payload: {} })
+
+      const pending = harness.bridge.requestTool('zotero_get_selected', {}, new AbortController().signal)
+      await waitFor(() => toolCalls(client.frames).length === 1)
+      const tool = firstToolCall(client.frames)
+      expect(tool.id).not.toBe(rpcId)
+
+      send(client.ws, { t: 'tool.result', id: tool.id, ok: true, result: { text: 'Title' } })
+      await expect(pending).resolves.toEqual({ text: 'Title' })
+
+      await waitFor(() => rpcResults(client.frames).length === 1, 1_000)
+      expect(rpcResultFor(client.frames, rpcId)).toEqual({
+        t: 'rpc.result',
+        id: rpcId,
+        ok: true,
+        result: { sessions: [] },
+      })
+      expect(fake.call.mock.calls[0]![0].rpcId).toBe(rpcId)
+      expect(fake.call.mock.calls[0]![0].signal.aborted).toBe(false)
+      closeQuietly(client.ws)
+    })
   })
 })
