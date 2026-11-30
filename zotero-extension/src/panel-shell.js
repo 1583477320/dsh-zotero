@@ -217,6 +217,24 @@
     }
   }
 
+  /**
+   * Bounding client rect as a plain JSON-safe array; `null` when the element
+   * cannot report geometry (detached nodes and the test double both can).
+   * Diagnostic aid for "mounted but not laid out" triage.
+   * @param {object} element - candidate element.
+   * @returns {Array<number>|null} `[x, y, width, height]` or null.
+   */
+  function rectOf(element) {
+    if (!element || typeof element.getBoundingClientRect !== 'function') return null;
+    try {
+      var r = element.getBoundingClientRect();
+      if (!r) return null;
+      return [r.x !== undefined ? r.x : r.left, r.y !== undefined ? r.y : r.top, r.width, r.height];
+    } catch (_error) {
+      return null;
+    }
+  }
+
   /** Collapse/expand an element via the XUL `collapsed` attribute. */
   function setCollapsed(element, collapsed) {
     if (!element) return;
@@ -649,8 +667,17 @@
 
       mounted.set(window, record);
       try {
+        // Rects make "mounted but not laid out" distinguishable: if the panel
+        // landed in a non-visible document, its client rect collapses while
+        // the dock parent's rect names the document actually being sized.
+        var panelRect = rectOf(built.panel);
+        var dockRect = rectOf(dockParent);
+        var docHref = document && document.location ? String(document.location) : '?';
         log('dsh-zotero panel: mounted [' + dockParent.getAttribute('id')
-          + ' | width ' + width + 'px]');
+          + ' | width ' + width + 'px'
+          + ' | panelRect ' + JSON.stringify(panelRect)
+          + ' | dockRect ' + JSON.stringify(dockRect)
+          + ' | doc ' + docHref + ']');
       } catch (_error) {
         // logging must never throw
       }
@@ -802,6 +829,17 @@
     '  background-color: #f7f7f7;',
     '  border-left: 1px solid #cfcfcf;',
     '  min-width: ' + MIN_WIDTH + 'px;',
+    // The reader's right pane lives INSIDE #appcontent; squeezing #appcontent
+    // to make room for this dock makes that pane's hbox overflow to the right,
+    // painting across this panel's rectangle. As a flex child of #browser,
+    // z-index alone lifts the whole panel subtree above the overflow (Gecko
+    // applies z-index to XUL box flex items without needing position).
+    '  z-index: 100;',
+    '}',
+    // Zotero's global CSS sets every splitter to z-index 1; keep ours just
+    // above the panel so the resize grip is never buried under it.
+    '#dsh-zotero-panel-splitter {',
+    '  z-index: 101;',
     '}',
     '.dsh-zotero-panel-header {',
     '  background-color: #ececec;',

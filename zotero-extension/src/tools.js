@@ -1099,6 +1099,13 @@
 
     /**
      * Extract one PDF page's text through PDF.js.
+     *
+     * The reader's viewer iframe is a separate `resource://` compartment, so
+     * `PDFViewerApplication` and everything reached through it arrive wrapped;
+     * method calls on a wrapped page can resolve to an object whose
+     * `getTextContent` is invisible to this compartment. Unwrap each hop
+     * before use — this is the standard chrome-drives-content pattern.
+     *
      * @param {object} reader - PDF reader.
      * @param {number} page - 1-based page number.
      * @returns {Promise<string>} joined text items.
@@ -1107,14 +1114,17 @@
       try {
         var primaryView = reader._internalReader && reader._internalReader._primaryView;
         var viewWindow = primaryView && primaryView._iframeWindow;
-        var application = viewWindow && viewWindow.PDFViewerApplication;
+        var application = unwrapContentObject(viewWindow && viewWindow.PDFViewerApplication);
         if (!application) throw new Error('PDF viewer is not ready');
         var viewer = application.pdfViewer || application;
         if (viewer && viewer.firstPagePromise) await viewer.firstPagePromise;
         else if (application.firstPagePromise) await application.firstPagePromise;
-        var pdfDocument = application.pdfDocument || (viewer && viewer.pdfDocument);
-        if (!pdfDocument) throw new Error('PDF document is not loaded');
-        var pdfPage = await pdfDocument.getPage(page);
+        var pdfDocument = unwrapContentObject(application.pdfDocument || (viewer && viewer.pdfDocument));
+        if (!pdfDocument || typeof pdfDocument.getPage !== 'function') throw new Error('PDF document is not loaded');
+        var pdfPage = unwrapContentObject(await pdfDocument.getPage(page));
+        if (!pdfPage || typeof pdfPage.getTextContent !== 'function') {
+          throw new Error('PDF page ' + page + ' is not a PDF.js page: ' + describeObject(pdfPage));
+        }
         var textContent = await pdfPage.getTextContent();
         return (textContent.items || []).map(function (item) { return item.str; }).join(' ');
       } catch (error) {
@@ -1381,6 +1391,60 @@
     };
   }
 
+  /**
+   * Follow a cross-compartment object to its unwrapped target when one is
+   * reachable; otherwise return the value unchanged. Wrapped content objects
+   * expose `wrappedJSObject`; the XPCNativeWrapper fallback covers objects
+   * reached through a different chrome API. Never throws.
+   *
+   * Module scope so both the nested reader extractor and `ns.tools` can reach
+   * it; the reader's viewer iframe is a separate `resource://` compartment and
+   * PDF.js objects reached from there arrive wrapped.
+   *
+   * @param {object} value - candidate object.
+   * @returns {object} the raw object, or the original.
+   */
+  function unwrapContentObject(value) {
+    if (value === null || value === undefined) return value;
+    try {
+      var raw = value.wrappedJSObject;
+      if (raw !== null && raw !== undefined) return raw;
+    } catch (_error) {
+      // fall through
+    }
+    try {
+      if (typeof XPCNativeWrapper !== 'undefined' && typeof XPCNativeWrapper.unwrap === 'function') {
+        return XPCNativeWrapper.unwrap(value);
+      }
+    } catch (_error) {
+      // fall through
+    }
+    return value;
+  }
+
+  /**
+   * Describe an unexpected object for a diagnostic error message.
+   * @param {object} value - value found where a PDF.js page was expected.
+   * @returns {string} toString tag, constructor name, and sample keys.
+   */
+  function describeObject(value) {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    var tag = Object.prototype.toString.call(value);
+    var ctor = '';
+    var own = [];
+    var proto = [];
+    try { ctor = value.constructor && value.constructor.name ? String(value.constructor.name) : ''; } catch (_error) { /* opaque */ }
+    // Own keys say what state the object carries; prototype names say what
+    // class it is. Both are wanted when a PDF.js page was expected and some
+    // other object arrived instead.
+    try { own = Object.getOwnPropertyNames(value).slice(0, 12); } catch (_error) { /* opaque */ }
+    try { proto = Object.getOwnPropertyNames(Object.getPrototypeOf(value)).slice(0, 10); } catch (_error) { /* opaque */ }
+    return tag + (ctor ? ' (' + ctor + ')' : '')
+      + ' own=[' + own.join(',') + ']'
+      + ' proto=[' + proto.join(',') + ']';
+  }
+
   ns.tools = {
     ZToolError: ZToolError,
     dispatchTable: dispatchTable,
@@ -1394,6 +1458,10 @@
     // by src/context.js; additive export so context capture never duplicates
     // reader logic.
     extractReaderText: extractReaderText,
+    // Cross-compartment helpers used by getReaderPageText; exported for tests
+    // and so context.js can unwrap reader objects the same way.
+    unwrapContentObject: unwrapContentObject,
+    describeObject: describeObject,
   };
 })(
   typeof this !== 'undefined' && this

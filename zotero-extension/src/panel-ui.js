@@ -155,6 +155,7 @@
       send: '发送',
       stop: '停止',
       notReady: '连接尚未就绪，请稍候…',
+      waitingBridge: '等待 dsh 桥连接…',
       disconnected: '连接已断开，正在重连…',
       noSession: '暂无可用会话',
       sessionListFailed: '加载会话列表失败',
@@ -181,6 +182,7 @@
       send: 'Send',
       stop: 'Stop',
       notReady: 'Bridge not ready yet; please wait…',
+      waitingBridge: 'Waiting for the dsh bridge…',
       disconnected: 'Disconnected; reconnecting…',
       noSession: 'No session available',
       sessionListFailed: 'Failed to load the session list',
@@ -887,6 +889,10 @@
     var rendered = false;
     var initialized = false;
     var initPromise = null;
+    /** session catalog loaded (initialize settled successfully) */
+    var sessionsLoaded = false;
+    /** initialize() currently awaiting rpcs */
+    var initInFlight = false;
 
     /** session catalog: resumable entries only (sessions.ts resumableSessions) */
     var sessions = [];
@@ -1658,27 +1664,48 @@
       await selectSession(sessionId);
     }
 
-    /** First-run bootstrap: list, restore persisted id, else create. */
+    /**
+     * First-run bootstrap: list, restore persisted id, else create.
+     *
+     * The first session.list is deferred until the bridge reports `ready`: the
+     * WebSocket opens only after startup finishes discovery, so a render-time
+     * rpc is refused by panel-client ("rpc frame not sent") and later times
+     * out with no retry — the session bar would stay empty forever. A failed
+     * attempt leaves `sessionsLoaded` false, so the next ready transition
+     * re-enters here and retries.
+     */
     async function initialize() {
-      var result;
-      try {
-        result = await rpc('session.list', {});
-      } catch (error) {
-        panelLog('dsh-zotero panel: session.list failed: ' + messageOf(error));
-        setStatus(stringFrom('sessionListFailed', 'Failed to load the session list'));
+      if (disposed || sessionsLoaded || initInFlight) return;
+      if (bridgeState !== 'ready') {
+        setStatus(stringFrom('waitingBridge', 'Waiting for the dsh bridge…'));
         renderSessions();
         return;
       }
-      if (disposed) return;
-      sessions = extractSessions(result);
-      renderSessions();
+      initInFlight = true;
+      try {
+        var result;
+        try {
+          result = await rpc('session.list', {});
+        } catch (error) {
+          panelLog('dsh-zotero panel: session.list failed: ' + messageOf(error));
+          setStatus(stringFrom('sessionListFailed', 'Failed to load the session list'));
+          renderSessions();
+          return;
+        }
+        if (disposed) return;
+        sessionsLoaded = true;
+        sessions = extractSessions(result);
+        renderSessions();
 
-      var persisted = readPersistedSessionId();
-      if (persisted !== '' && findSession(persisted) !== null) {
-        await selectSession(persisted);
-        return;
+        var persisted = readPersistedSessionId();
+        if (persisted !== '' && findSession(persisted) !== null) {
+          await selectSession(persisted);
+          return;
+        }
+        await createSession();
+      } finally {
+        initInFlight = false;
       }
-      await createSession();
     }
 
     // -- sending / stopping --------------------------------------------------
@@ -2453,6 +2480,11 @@
       bridgeState = value;
       updateBanner();
       updateComposerState();
+      // The initial (or a failed) session.list is gated on ready; this is the
+      // only place that can fire it after the socket comes up. Once
+      // sessionsLoaded is true, initialize() is a no-op, so ordinary
+      // disconnect/reconnect cycles do not re-list.
+      if (value === 'ready') void initialize();
     }
 
     // -- DOM construction ----------------------------------------------------

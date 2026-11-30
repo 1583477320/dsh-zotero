@@ -798,3 +798,27 @@ test('noteFragment escapes plain text into paragraphs and passes HTML through', 
   assert.equal(ns.tools.noteFragment('x' + newline + 'y', false), '<p>x</p><p>y</p>');
   assert.equal(ns.tools.noteFragment('<b>raw</b>', true), '<b>raw</b>');
 });
+
+test('unwrapContentObject follows wrappedJSObject and tolerates opaque values', () => {
+  const raw = { getTextContent: function () {} };
+  const wrapper = { wrappedJSObject: raw };
+  assert.equal(ns.tools.unwrapContentObject(wrapper), raw, 'unwraps a cross-compartment wrapper');
+  assert.equal(ns.tools.unwrapContentObject(raw), raw, 'plain object passes through');
+  assert.equal(ns.tools.unwrapContentObject(null), null);
+  assert.equal(ns.tools.unwrapContentObject(undefined), undefined);
+  // A getter that throws must not escape — the caller falls back to the value.
+  const hostile = {};
+  Object.defineProperty(hostile, 'wrappedJSObject', { get() { throw new Error('denied'); } });
+  assert.equal(ns.tools.unwrapContentObject(hostile), hostile);
+});
+
+test('describeObject names the shape an unexpected value actually has', () => {
+  assert.equal(ns.tools.describeObject(null), 'null');
+  assert.equal(ns.tools.describeObject(undefined), 'undefined');
+  const text = ns.tools.describeObject({ foo: 1 });
+  assert.ok(text.includes('[object Object]'), text);
+  assert.ok(text.includes('foo'), text);
+  // An object whose prototype is unreachable still yields its toString tag.
+  const opaque = Object.create(null);
+  assert.ok(ns.tools.describeObject(opaque).includes('[object Object]'));
+});

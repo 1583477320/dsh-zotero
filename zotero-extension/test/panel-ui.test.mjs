@@ -1358,6 +1358,60 @@ test('bridge disconnect shows the banner and hides it on ready; typed input surv
   assert.notEqual(els.input.disabled, true, 'composer re-enabled when ready');
 });
 
+test('initial session.list waits for the bridge to be ready before it is sent', async () => {
+  // Live failure this guards: render() fired session.list while the socket was
+  // still closed; panel-client refused the frame ("rpc frame not sent"), and
+  // ~31 s later the UI logged session.list failed: RPC timed out with no
+  // retry. The session bar therefore stayed empty forever.
+  const f = setup({ state: 'connecting' });
+  await f.ui.render();
+  await flush();
+
+  assert.equal(
+    f.panelClient.calls.filter((call) => call.method === 'session.list').length,
+    0,
+    'session.list must not be sent while the bridge is still connecting',
+  );
+  assert.ok(
+    f.logs.some((line) => line.includes('等待')) || f.container.textContent.includes('等待'),
+    'the panel tells the user it is waiting for the bridge',
+  );
+
+  f.bridgeClient.emitState('ready');
+  await flush();
+  await flush();
+
+  assert.equal(
+    f.panelClient.calls.filter((call) => call.method === 'session.list').length,
+    1,
+    'the first ready transition sends exactly one session.list',
+  );
+});
+
+test('a failed session.list is retried on a later ready transition', async () => {
+  let attempts = 0;
+  const script = (method, payload) => {
+    if (method === 'session.list') {
+      attempts += 1;
+      if (attempts === 1) throw new Error('gateway hiccup');
+      return defaultScript(method, payload);
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ state: 'ready', script });
+  await f.ui.render();
+  await flush();
+  assert.equal(attempts, 1, 'first init runs immediately when already ready');
+  assert.ok(f.logs.some((line) => line.includes('session.list failed')), 'failure surfaced in the log');
+
+  f.bridgeClient.emitState('connecting');
+  f.bridgeClient.emitState('ready');
+  await flush();
+  await flush();
+
+  assert.equal(attempts, 2, 'a later ready transition retries the failed initialization');
+});
+
 // ===========================================================================
 // 10. strings
 // ===========================================================================
