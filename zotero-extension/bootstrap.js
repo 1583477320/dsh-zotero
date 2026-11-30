@@ -4,13 +4,14 @@
  * `Components`, and `Zotero` available as globals; there is no `window`
  * global, so the main window is always obtained from `Zotero.getMainWindow()`.
  *
- * The four shipped modules under src/ are classic scripts (Zotero's subscript
+ * The five shipped modules under src/ are classic scripts (Zotero's subscript
  * loader cannot parse ESM). They are evaluated with
  * `Services.scriptloader.loadSubScriptWithOptions` into a plain object
  * (`ctx`) used as the subscript target, and they publish themselves on the
  * shared `DSHZotero` namespace. Runtime state — the bridge client, the
- * discovery client, the facade — is stored on that same `ctx` so shutdown can
- * always reach it, whatever happens to globals in between.
+ * discovery client, the facade, the menubar controller — is stored on that
+ * same `ctx` (or on module globals) so shutdown can always reach it, whatever
+ * happens to globals in between.
  */
 
 var chromeHandle = null;
@@ -21,16 +22,24 @@ var _startupPromise = null;
 var _shutdownPromise = null;
 var _shutdownRequested = false;
 
+/** Menubar UI state (src/menu.js): one controller plus the windows it serves. */
+var _menuController = null;
+var _mountedWindows = new Set();
+var _windowsToMount = new Set();
+var _discoveredWsUrl = undefined;
+
 /** Pref namespace used by this extension (second arg `true` = not under extensions.zotero.). */
 var PREF_TOKEN = 'dsh-zotero.token';
 var PREF_LAST_CONFIG = 'dsh-zotero.lastConfigUrl';
+var PREF_ENABLED = 'dsh-zotero.enabled';
 
-/** Shipped modules, in dependency order: protocol first. */
+/** Shipped modules, in dependency order: protocol first, menu last. */
 var SHIPPED_MODULES = [
   'src/protocol.js',
   'src/discovery.js',
   'src/bridge-client.js',
   'src/tools.js',
+  'src/menu.js',
 ];
 
 function log(message) {
@@ -80,6 +89,37 @@ function messageOf(error) {
 function install(data, reason) {
   // Nothing to prepare: the extension has no database, migrations, or
   // first-run UI. Everything happens in startup().
+}
+
+/**
+ * Zotero calls this for each main window as it loads. Mount the menubar menu
+ * into that window; if startup has not built the controller yet the window is
+ * queued and flushed as soon as it exists.
+ *
+ * @param {{window: Window}} [payload] - bootstrap window payload.
+ * @returns {void}
+ */
+function onMainWindowLoad({ window } = {}) {
+  try {
+    mountMenuForWindow(window || null);
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/**
+ * Zotero calls this as a main window unloads. Remove that window's menu and
+ * every handler with it, so nothing survives the window it was built in.
+ *
+ * @param {{window: Window}} [payload] - bootstrap window payload.
+ * @returns {void}
+ */
+function onMainWindowUnload({ window } = {}) {
+  try {
+    unmountMenuForWindow(window || null);
+  } catch (error) {
+    logError(error);
+  }
 }
 
 /**
@@ -171,12 +211,43 @@ async function _doStartup(rootURI) {
     ctx.DSHZotero = globalThis.DSHZotero;
   }
   var ns = ctx.DSHZotero;
-  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.tools) {
+  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.tools || !ns.menu) {
     throw new Error('shipped modules did not attach the DSHZotero namespace to the subscript target');
   }
   log('modules loaded: ' + SHIPPED_MODULES.join(', '));
 
-  // -- 5. await full Zotero initialization --------------------------------
+  // -- 5. menubar controller ------------------------------------------------
+  // Built before any await so the menu exists even if a later startup step
+  // fails. A guard keeps a retrying startup() from orphaning an already
+  // mounted controller (and drawing a second menu).
+  try {
+    if (!_menuController) {
+      _menuController = ns.menu.createMenuController({
+        strings: ns.menu.stringsForLocale(detectLocale()),
+        getBridgeState: currentBridgeState,
+        isEnabled: isConnectionEnabled,
+        setEnabled: setConnectionEnabled,
+        getDiscoveredUrl: function () {
+          return _discoveredWsUrl;
+        },
+        openPanel: openDshPanel,
+        log: function (message) {
+          log(message);
+        },
+      });
+      log('menubar controller created (locale ' + detectLocale() + ')');
+    }
+    // Windows whose onMainWindowLoad arrived before the controller existed.
+    flushPendingMenuMounts();
+    // Zotero may call startup() after the main window is already open and
+    // never fire onMainWindowLoad for it, so mount it explicitly.
+    mountMenuForWindow(_mainWindow);
+  } catch (error) {
+    logError(error);
+    _menuController = null;
+  }
+
+  // -- 6. await full Zotero initialization --------------------------------
   await Zotero.initializationPromise;
   if (_shutdownRequested) return;
   await Zotero.unlockPromise;
@@ -198,7 +269,11 @@ async function _doStartup(rootURI) {
   }
   seedWindowDependencies(ctx, _mainWindow);
 
-  // -- 6. resolve host dependencies ---------------------------------------
+  // Retry the menubar mount against the fully built UI; mount() is idempotent
+  // per window, so this is a no-op when the early mount already succeeded.
+  mountMenuForWindow(_mainWindow);
+
+  // -- 7. resolve host dependencies ---------------------------------------
   var WebSocketImpl = resolveWebSocket(ctx, _mainWindow);
   if (!WebSocketImpl) {
     log('ERROR: no WebSocket constructor available (checked subscript target, main window, hidden window); bridge not started');
@@ -226,23 +301,28 @@ async function _doStartup(rootURI) {
     },
   });
 
-  // -- 7. token ------------------------------------------------------------
+  // -- 8. token ------------------------------------------------------------
   var token = await readBridgeToken();
   if (_shutdownRequested) return;
 
-  // -- 8. discovery --------------------------------------------------------
+  // -- 9. discovery --------------------------------------------------------
   var discovery = ns.discovery.createDiscovery({
     fetchImpl: fetchImpl,
     rememberedUrl: readRememberedConfigUrl(),
-    onFound: function (configUrl) {
+    onFound: function (configUrl, payload) {
       rememberConfigUrl(configUrl);
+      // Expose the discovered ws URL to the menu (status detail + panel row).
+      if (payload && typeof payload.wsUrl === 'string' && payload.wsUrl !== '') {
+        _discoveredWsUrl = payload.wsUrl;
+      }
+      refreshMenus();
     },
     log: function (message) {
       log(message);
     },
   });
 
-  // -- 9. bridge client ----------------------------------------------------
+  // -- 10. bridge client ---------------------------------------------------
   var client = new ns.bridgeClient.BridgeClient({
     WebSocketImpl: WebSocketImpl,
     token: token,
@@ -264,6 +344,8 @@ async function _doStartup(rootURI) {
     },
     onStateChange: function (state) {
       log('bridge state: ' + state);
+      // The menu is driven exclusively by this callback — never by polling.
+      refreshMenus();
     },
     log: function (message) {
       log(message);
@@ -279,13 +361,13 @@ async function _doStartup(rootURI) {
     return;
   }
 
-  // -- 10. publish state on the subscript target --------------------------
+  // -- 11. publish state on the subscript target ---------------------------
   ctx.bridgeClient = client;
   ctx.discovery = discovery;
   ctx.facade = facade;
   ctx.stopping = false;
 
-  // -- 11. window unload listener -----------------------------------------
+  // -- 12. window unload listener ------------------------------------------
   if (_mainWindow && typeof _mainWindow.addEventListener === 'function') {
     _unloadListener = function () {
       log('main window unloaded; stopping bridge client');
@@ -299,10 +381,18 @@ async function _doStartup(rootURI) {
     }
   }
 
-  // -- 12. connect ---------------------------------------------------------
-  client.start();
-  log('started (Zotero ' + (typeof Zotero.version === 'string' ? Zotero.version : '?')
-    + ', token ' + (token === '' ? 'EMPTY' : 'present') + ')');
+  // -- 13. connect ---------------------------------------------------------
+  // Respect the persisted toggle: when the user paused the connection the
+  // client stays idle until they click 启用连接 in the menu.
+  var enabledAtStart = isConnectionEnabled();
+  if (enabledAtStart) {
+    client.start();
+  } else {
+    log('connection disabled by user (' + PREF_ENABLED + '=false); client left idle');
+  }
+  log('ready (Zotero ' + (typeof Zotero.version === 'string' ? Zotero.version : '?')
+    + ', token ' + (token === '' ? 'EMPTY' : 'present')
+    + ', connection ' + (enabledAtStart ? 'on' : 'paused') + ')');
 }
 
 /**
@@ -529,6 +619,244 @@ function rememberConfigUrl(configUrl) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Menubar UI and the connection toggle
+// ---------------------------------------------------------------------------
+
+/**
+ * UI locale for string selection. Zotero exposes `Zotero.locale`; the Intl
+ * and Gecko service locales are fallbacks. Any `zh*` locale gets the
+ * Simplified Chinese table in `src/menu.js`.
+ *
+ * @returns {string} a BCP-47-ish locale tag, or `'en'`.
+ */
+function detectLocale() {
+  var locale = '';
+  try {
+    if (typeof Zotero !== 'undefined' && Zotero && typeof Zotero.locale === 'string') {
+      locale = Zotero.locale;
+    }
+  } catch (_error) {
+    // locale not available yet
+  }
+  if (!locale) {
+    try {
+      if (typeof Zotero !== 'undefined' && Zotero && Zotero.Intl
+        && typeof Zotero.Intl.locale === 'string') {
+        locale = Zotero.Intl.locale;
+      }
+    } catch (_error) {
+      // locale not available yet
+    }
+  }
+  if (!locale) {
+    try {
+      if (typeof Services !== 'undefined' && Services.locale
+        && typeof Services.locale.appLocaleAsBCP47 === 'string') {
+        locale = Services.locale.appLocaleAsBCP47;
+      }
+    } catch (_error) {
+      // locale service not available
+    }
+  }
+  return locale || 'en';
+}
+
+/**
+ * Whether the connection is enabled. Only an explicit `false` disables it,
+ * so a missing pref (fresh install) defaults to on.
+ *
+ * @returns {boolean} true unless the user paused the connection.
+ */
+function isConnectionEnabled() {
+  try {
+    return Zotero.Prefs.get(PREF_ENABLED, true) !== false;
+  } catch (_error) {
+    return true;
+  }
+}
+
+/** Persist the toggle; persistence is best effort and never blocks the UI. */
+function writeEnabledPref(value) {
+  try {
+    Zotero.Prefs.set(PREF_ENABLED, value === true, true);
+  } catch (error) {
+    log('could not persist ' + PREF_ENABLED + ': ' + messageOf(error));
+  }
+}
+
+/**
+ * The live state shown in the menu. A user pause (`dsh-zotero.enabled=false`)
+ * wins over the client's own `stopped` so the row reads 已暂停 rather than
+ * 未连接 while the toggle offers 启用连接.
+ *
+ * @returns {string} `paused`, or the BridgeClient state (`idle` when absent).
+ */
+function currentBridgeState() {
+  if (!isConnectionEnabled()) return 'paused';
+  var ctx = _ctx;
+  var client = ctx ? ctx.bridgeClient : null;
+  if (!client) return 'idle';
+  var state = client.state;
+  return typeof state === 'string' && state !== '' ? state : 'idle';
+}
+
+/**
+ * Apply the connection toggle for the whole Zotero instance. The pref is
+ * written first — synchronously — so the menu's optimistic refresh is correct
+ * immediately; the client's own `onStateChange` then refreshes again as the
+ * transition settles. `stop()` suppresses reconnects, and a later `start()`
+ * reverses it, so pause/resume reuses the same client instance.
+ *
+ * @param {boolean} enabled - true to (re)connect, false to pause.
+ * @returns {Promise<void>}
+ */
+async function setConnectionEnabled(enabled) {
+  var value = enabled === true;
+  writeEnabledPref(value);
+
+  var ctx = _ctx;
+  var client = ctx ? ctx.bridgeClient : null;
+
+  if (!value) {
+    if (client) {
+      try {
+        await client.stop();
+      } catch (error) {
+        logError(error);
+      }
+    }
+    log('connection paused by user');
+  } else if (client) {
+    try {
+      client.start();
+    } catch (error) {
+      logError(error);
+    }
+    log('connection resumed by user');
+  } else {
+    // startup() is still assembling the client; its step 13 reads the pref
+    // we just wrote and starts it, so no work is needed here.
+    log('connection enabled by user; startup will start the bridge client');
+  }
+
+  refreshMenus();
+}
+
+/** Push live state into every mounted menu; never throws. */
+function refreshMenus() {
+  try {
+    if (_menuController) _menuController.refresh();
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/**
+ * Mount the menu into one window. Windows that arrive before the controller
+ * exists are queued in `_windowsToMount` and flushed by startup().
+ *
+ * @param {object|null} win - target window.
+ * @returns {boolean} true when a menu record now exists for this window.
+ */
+function mountMenuForWindow(win) {
+  if (!win) return false;
+  if (!_menuController) {
+    _windowsToMount.add(win);
+    return false;
+  }
+  try {
+    var record = _menuController.mount(win);
+    if (record) {
+      _mountedWindows.add(win);
+      return true;
+    }
+  } catch (error) {
+    logError(error);
+  }
+  return false;
+}
+
+/** Mount every window that queued up before the controller was built. */
+function flushPendingMenuMounts() {
+  if (_windowsToMount.size === 0) return;
+  var pending = Array.from(_windowsToMount);
+  _windowsToMount.clear();
+  for (var i = 0; i < pending.length; i++) {
+    mountMenuForWindow(pending[i]);
+  }
+}
+
+/** Remove the menu from one window; safe for unknown or already-unmounted windows. */
+function unmountMenuForWindow(win) {
+  if (!win) return;
+  _windowsToMount.delete(win);
+  _mountedWindows.delete(win);
+  try {
+    if (_menuController) _menuController.unmount(win);
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/**
+ * Open the DSH web GUI in the system browser. The discovery beacon only
+ * reports the `ws://` bridge URL; the HTTP GUI serves the same host:port, and
+ * `src/menu.js` has already reduced it to `http://host:port` before calling.
+ *
+ * @param {string} url - `http://127.0.0.1:<port>`.
+ * @returns {void}
+ */
+function openDshPanel(url) {
+  if (typeof url !== 'string' || url === '') return;
+
+  try {
+    if (typeof Zotero !== 'undefined' && Zotero && typeof Zotero.launchURL === 'function') {
+      Zotero.launchURL(url);
+      log('opened ' + url + ' via Zotero.launchURL');
+      return;
+    }
+  } catch (error) {
+    log('Zotero.launchURL failed: ' + messageOf(error));
+  }
+
+  try {
+    if (typeof Services !== 'undefined' && Services.io && Services.launcher
+      && typeof Services.launcher.openURI === 'function') {
+      Services.launcher.openURI(Services.io.newURI(url), null);
+      log('opened ' + url + ' via Services.launcher');
+      return;
+    }
+  } catch (error) {
+    log('Services.launcher failed: ' + messageOf(error));
+  }
+
+  try {
+    var external = Components.classes['@mozilla.org/uriloader/external-protocol-service;1']
+      .getService(Components.interfaces.nsIExternalProtocolService);
+    external.loadURI(Services.io.newURI(url), null);
+    log('opened ' + url + ' via the external protocol service');
+    return;
+  } catch (error) {
+    log('external protocol service failed: ' + messageOf(error));
+  }
+
+  try {
+    var win = (typeof Zotero !== 'undefined' && Zotero && Zotero.getMainWindow)
+      ? Zotero.getMainWindow()
+      : null;
+    if (win && typeof win.open === 'function') {
+      win.open(url);
+      log('opened ' + url + ' via window.open');
+      return;
+    }
+  } catch (error) {
+    log('window.open failed: ' + messageOf(error));
+  }
+
+  log('could not open ' + url);
+}
+
 /** Stop the current client if one exists; never throws. */
 async function stopClientSafely() {
   var ctx = _ctx;
@@ -554,9 +882,9 @@ async function stopClientSafely() {
 }
 
 /**
- * Stop the extension: client, timers, unload listener, chrome handle, and the
- * shared namespace. Idempotent and exception-safe by construction — Zotero
- * calls this during shutdown and a throw here would strand the process.
+ * Stop the extension: menus, client, timers, unload listener, chrome handle,
+ * and the shared namespace. Idempotent and exception-safe by construction —
+ * Zotero calls this during shutdown and a throw here would strand the process.
  *
  * @param {object} data - bootstrap data from Zotero.
  * @param {number} reason - bootstrap reason code.
@@ -576,14 +904,34 @@ async function shutdown(data, reason) {
 
 /** The shutdown body. */
 async function _doShutdown() {
-  // 1. Stop the bridge client (also clears its hello/watchdog/reconnect timers).
+  // 1. Unmount every window's menubar menu and null the controller so any
+  //    late state-change callback (the client can still emit one below)
+  //    becomes an immediate no-op.
+  try {
+    if (_menuController) {
+      _mountedWindows.forEach(function (win) {
+        try {
+          _menuController.unmount(win);
+        } catch (error) {
+          logError(error);
+        }
+      });
+    }
+  } catch (error) {
+    logError(error);
+  }
+  _mountedWindows.clear();
+  _windowsToMount.clear();
+  _menuController = null;
+
+  // 2. Stop the bridge client (also clears its hello/watchdog/reconnect timers).
   try {
     await stopClientSafely();
   } catch (error) {
     logError(error);
   }
 
-  // 2. Remove the window unload listener from the same window it was added to.
+  // 3. Remove the window unload listener from the same window it was added to.
   try {
     if (_unloadListener) {
       var win = null;
@@ -601,7 +949,7 @@ async function _doShutdown() {
   }
   _unloadListener = null;
 
-  // 3. Drop state from the subscript target and the shared namespace.
+  // 4. Drop state from the subscript target and the shared namespace.
   var ctx = _ctx;
   if (ctx) {
     try {
@@ -621,7 +969,7 @@ async function _doShutdown() {
     // ignore
   }
 
-  // 4. Release the chrome package.
+  // 5. Release the chrome package.
   try {
     if (chromeHandle) {
       chromeHandle.destruct();
@@ -633,6 +981,7 @@ async function _doShutdown() {
 
   _ctx = null;
   _mainWindow = null;
+  _discoveredWsUrl = undefined;
   _startupPromise = null;
   _shutdownPromise = null;
   log('shutdown complete');
@@ -648,18 +997,14 @@ async function _doShutdown() {
  * @returns {Promise<void>}
  */
 async function uninstall(data, reason) {
-  try {
-    if (typeof Zotero !== 'undefined' && Zotero && Zotero.Prefs) {
-      Zotero.Prefs.clear(PREF_TOKEN, true);
+  var prefs = [PREF_TOKEN, PREF_LAST_CONFIG, PREF_ENABLED];
+  for (var i = 0; i < prefs.length; i++) {
+    try {
+      if (typeof Zotero !== 'undefined' && Zotero && Zotero.Prefs) {
+        Zotero.Prefs.clear(prefs[i], true);
+      }
+    } catch (_error) {
+      // pref service may already be gone
     }
-  } catch (_error) {
-    // pref service may already be gone
-  }
-  try {
-    if (typeof Zotero !== 'undefined' && Zotero && Zotero.Prefs) {
-      Zotero.Prefs.clear(PREF_LAST_CONFIG, true);
-    }
-  } catch (_error) {
-    // pref service may already be gone
   }
 }
