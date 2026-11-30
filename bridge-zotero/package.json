@@ -27,9 +27,7 @@
     "lib/types/**/*.d.ts",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg",
-    "README.md",
-    "LICENSE"
+    "icon.svg"
   ],
   "icon": "./icon.svg",
   "engines": {
