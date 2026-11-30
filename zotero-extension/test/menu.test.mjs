@@ -145,10 +145,16 @@ function makeWindow() {
  * Build a controller over mutable status + a fake window.
  * `status` is mutated by tests to simulate live bridge transitions.
  */
-function setup({ strings, state = 'idle', enabled = true, discoveredUrl } = {}) {
+function setup({
+  strings,
+  state = 'idle',
+  enabled = true,
+  discoveredUrl,
+  panelVisible = false,
+} = {}) {
   const { ns } = loadScriptContext('menu.js', { protocol: false });
-  const status = { state, enabled, discoveredUrl };
-  const calls = { setEnabled: [], openPanel: [] };
+  const status = { state, enabled, discoveredUrl, panelVisible };
+  const calls = { setEnabled: [], openPanel: [], togglePanel: [] };
   const controller = ns.menu.createMenuController({
     strings: strings ?? ns.menu.STRINGS.en,
     getBridgeState: () => status.state,
@@ -161,17 +167,24 @@ function setup({ strings, state = 'idle', enabled = true, discoveredUrl } = {}) 
     openPanel: (url) => {
       calls.openPanel.push(url);
     },
+    // Simulates bootstrap's wiring to the panel shell: toggling flips the
+    // observable state, exactly as shell.setVisible() + onToggleVisible do.
+    isPanelVisible: () => status.panelVisible,
+    togglePanel: () => {
+      calls.togglePanel.push(true);
+      status.panelVisible = !status.panelVisible;
+    },
   });
   return { ns, controller, status, calls, win: makeWindow() };
 }
 
 /**
- * Navigate the mounted menu DOM: popup → the five contract children, then the
+ * Navigate the mounted menu DOM: popup → the six contract children, then the
  * status row's dot / text / detail labels.
  */
 function structure(record) {
   const popup = record.menu.children[0];
-  const [statusRow, separator1, toggle, separator2, panel] = popup.children;
+  const [statusRow, separator1, toggle, separator2, panel, panelToggle] = popup.children;
   const statusLine = statusRow.children[0];
   return {
     menu: record.menu,
@@ -179,6 +192,7 @@ function structure(record) {
     statusRow,
     toggle,
     panel,
+    panelToggle,
     separators: [separator1, separator2],
     dot: statusLine.children[0],
     text: statusLine.children[1],
@@ -190,7 +204,7 @@ function structure(record) {
 // 1. mount() structure
 // ---------------------------------------------------------------------------
 
-test('mount() appends a dsh-zotero menu to the menubar with five popup children', () => {
+test('mount() appends a dsh-zotero menu to the menubar with six popup children', () => {
   const { controller, win, ns } = setup();
   const record = controller.mount(win);
   assert.ok(record, 'mount should return the per-window record');
@@ -205,8 +219,8 @@ test('mount() appends a dsh-zotero menu to the menubar with five popup children'
   assert.equal(dom.popup.tagName, 'MENUPOPUP');
   assert.equal(
     dom.popup.children.length,
-    5,
-    'contract: status, separator, toggle, separator, panel',
+    6,
+    'contract: status, separator, toggle, separator, openPanel, panelToggle',
   );
   assert.equal(dom.statusRow.tagName, 'VBOX', 'status is one display-only row');
   assert.equal(dom.statusRow.getAttribute('disabled'), 'true', 'status row is disabled');
@@ -215,6 +229,8 @@ test('mount() appends a dsh-zotero menu to the menubar with five popup children'
   assert.equal(dom.toggle.tagName, 'MENUITEM');
   assert.equal(dom.separators[1].tagName, 'MENUSEPARATOR');
   assert.equal(dom.panel.tagName, 'MENUITEM');
+  assert.equal(dom.panelToggle.tagName, 'MENUITEM',
+    'panel-visibility row sits immediately after the open-panel row');
 });
 
 test('mount() is idempotent per window and refresh() updates every mounted window', () => {
@@ -309,11 +325,13 @@ test('unmount() removes the menu and clears handlers; safe to repeat or to call 
   const dom = structure(record);
   assert.equal(dom.toggle.listeners.get('command').length, 1);
   assert.equal(dom.panel.listeners.get('command').length, 1);
+  assert.equal(dom.panelToggle.listeners.get('command').length, 1);
 
   controller.unmount(win);
   assert.equal(win.menubar.children.length, 0, 'menu removed from the menubar');
   assert.equal(dom.toggle.listeners.get('command').length, 0, 'toggle handler cleared');
   assert.equal(dom.panel.listeners.get('command').length, 0, 'panel handler cleared');
+  assert.equal(dom.panelToggle.listeners.get('command').length, 0, 'panelToggle handler cleared');
 
   // Dispatching after unmount must be a no-op.
   dom.toggle.dispatch('command');
@@ -363,6 +381,10 @@ test('zh and en strings produce correctly localized labels', () => {
   assert.equal(enDom.toggle.label, 'Pause');
   assert.equal(zhDom.panel.label, '打开 dsh 面板');
   assert.equal(enDom.panel.label, 'Open dsh panel');
+  // Panel-visibility row: zh controller has no isPanelVisible dep → defaults
+  // to hidden; setup() defaults panelVisible=false as well.
+  assert.equal(zhDom.panelToggle.label, '显示助手面板');
+  assert.equal(enDom.panelToggle.label, 'Show assistant panel');
   assert.equal(zhDom.detail.value, '未发现 dsh', 'detail uses the localized fallback');
   assert.equal(enDom.detail.value, 'No dsh found');
 
@@ -415,7 +437,67 @@ test('webUrlFromWsUrl derives the HTTP GUI origin and rejects unusable input', (
 });
 
 // ---------------------------------------------------------------------------
-// 7. Defensive mounting
+// 7. Panel-visibility row (Task P6)
+// ---------------------------------------------------------------------------
+
+test('the panel-visibility row flips its label and calls togglePanel exactly once per click', () => {
+  const { controller, calls, win } = setup({ panelVisible: false });
+  const dom = structure(controller.mount(win));
+
+  assert.equal(dom.panelToggle.label, 'Show assistant panel', 'hidden → offer to show');
+
+  dom.panelToggle.dispatch('command');
+  assert.equal(calls.togglePanel.length, 1, 'togglePanel called exactly once');
+  assert.equal(dom.panelToggle.label, 'Hide assistant panel',
+    'label re-read after the callback (bootstrap flips the shell)');
+
+  dom.panelToggle.dispatch('command');
+  assert.equal(calls.togglePanel.length, 2);
+  assert.equal(dom.panelToggle.label, 'Show assistant panel');
+});
+
+test('zh strings label the panel row 显示助手面板 / 隐藏助手面板', () => {
+  const { ns } = loadScriptContext('menu.js', { protocol: false });
+  const status = { panelVisible: false };
+  const calls = [];
+  const controller = ns.menu.createMenuController({
+    strings: ns.menu.STRINGS.zh,
+    isPanelVisible: () => status.panelVisible,
+    togglePanel: () => {
+      calls.push(true);
+      status.panelVisible = !status.panelVisible;
+    },
+  });
+  const dom = structure(controller.mount(makeWindow()));
+
+  assert.equal(dom.panelToggle.label, '显示助手面板');
+  assert.equal(dom.panelToggle.getAttribute('label'), '显示助手面板');
+  assert.equal(ns.menu.STRINGS.en.panelShow, 'Show assistant panel',
+    'the two locales share the same key');
+  assert.equal(ns.menu.STRINGS.en.panelHide, 'Hide assistant panel');
+
+  dom.panelToggle.dispatch('command');
+  assert.equal(calls.length, 1);
+  assert.equal(dom.panelToggle.label, '隐藏助手面板');
+});
+
+test('the panel-visibility row is safe with no isPanelVisible / togglePanel deps', () => {
+  const { ns } = loadScriptContext('menu.js', { protocol: false });
+  const controller = ns.menu.createMenuController({
+    strings: ns.menu.STRINGS.en,
+    // deliberately omit both new deps
+  });
+  const dom = structure(controller.mount(makeWindow()));
+
+  assert.equal(dom.panelToggle.label, 'Show assistant panel',
+    'defaults to "hidden" so the first click shows the panel');
+  assert.doesNotThrow(() => dom.panelToggle.dispatch('command'),
+    'missing togglePanel must be a noop, not a throw');
+  assert.equal(dom.panelToggle.listeners.get('command').length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Defensive mounting
 // ---------------------------------------------------------------------------
 
 test('mount() returns null when there is no window document or no menubar', () => {

@@ -10,6 +10,10 @@
  *   - `setEnabled(bool)`   flip the toggle (may return a promise)
  *   - `getDiscoveredUrl()` the last discovered `ws://…/zotero/bridge`, or undefined
  *   - `openPanel(url)`     launch the DSH web GUI
+ *   - `isPanelVisible()`   optional (Task P6): is the docked assistant panel
+ *                          currently visible? default `() => false`
+ *   - `togglePanel()`      optional (Task P6): show/hide the docked panel
+ *                          (bootstrap owns the actual shell call); default noop
  *   - `document`           optional fallback document; normally each window's own
  *   - `log(msg)`           diagnostic sink
  *
@@ -29,7 +33,8 @@
  *         ├ menuseparator
  *         ├ menuitem toggle       ("暂停连接" ⇄ "启用连接")
  *         ├ menuseparator
- *         └ menuitem panel        ("打开 dsh 面板"; disabled until discovery)
+ *         ├ menuitem panel        ("打开 dsh 面板"; disabled until discovery)
+ *         └ menuitem panelToggle  ("显示助手面板" ⇄ "隐藏助手面板")
  *
  * Everything updates from `refresh()`, which bootstrap.js calls from
  * `BridgeClient.onStateChange`, discovery results, and toggle clicks — there
@@ -62,6 +67,12 @@
       toggleEnable: '启用连接',
       togglePause: '暂停连接',
       openPanel: '打开 dsh 面板',
+      panelShow: '显示助手面板',
+      panelHide: '隐藏助手面板',
+      // Panel shell (src/panel-shell.js) chrome strings.
+      panelTitle: 'dsh 助手',
+      panelPlaceholder: '面板即将载入…',
+      panelClose: '关闭面板',
       noDshFound: '未发现 dsh',
     },
     en: {
@@ -75,6 +86,12 @@
       toggleEnable: 'Enable',
       togglePause: 'Pause',
       openPanel: 'Open dsh panel',
+      panelShow: 'Show assistant panel',
+      panelHide: 'Hide assistant panel',
+      // Panel shell (src/panel-shell.js) chrome strings.
+      panelTitle: 'dsh Assistant',
+      panelPlaceholder: 'Panel loading soon…',
+      panelClose: 'Close panel',
       noDshFound: 'No dsh found',
     },
   };
@@ -238,6 +255,8 @@
    * @param {Function} [options.setEnabled] - `(boolean) => void|Promise`.
    * @param {Function} [options.getDiscoveredUrl] - `() => wsUrl|undefined`.
    * @param {Function} [options.openPanel] - `(httpUrl) => void`.
+   * @param {Function} [options.isPanelVisible] - `() => boolean`; default false.
+   * @param {Function} [options.togglePanel] - `() => void`; default noop.
    * @param {object} [options.document] - fallback document for mount().
    * @param {Function} [options.log] - diagnostic sink.
    * @returns {{mount: Function, unmount: Function, refresh: Function}}
@@ -256,6 +275,16 @@
       ? opts.getDiscoveredUrl
       : null;
     var openPanelFn = typeof opts.openPanel === 'function' ? opts.openPanel : null;
+    // Task P6: the docked assistant panel is owned by bootstrap.js; the menu
+    // only asks and commands, so this module stays free of Zotero/XUL refs.
+    var isPanelVisibleFn = typeof opts.isPanelVisible === 'function'
+      ? opts.isPanelVisible
+      : function () {
+        return false;
+      };
+    var togglePanelFn = typeof opts.togglePanel === 'function'
+      ? opts.togglePanel
+      : function () {};
     var fallbackDocument = opts.document;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
 
@@ -296,12 +325,22 @@
       }
     }
 
+    function panelVisibleNow() {
+      try {
+        return isPanelVisibleFn() === true;
+      } catch (error) {
+        log('dsh-zotero menu: isPanelVisible failed: ' + messageOf(error));
+        return false;
+      }
+    }
+
     // -- per-window refresh ---------------------------------------------------
 
     /**
      * Push the current live state into one window's elements.
      * @param {object} record - mounted menu record.
-     * @returns {{status: string, detail: string, toggle: string, panelDisabled: boolean}}
+     * @returns {{status: string, detail: string, toggle: string,
+     *            panelDisabled: boolean, panelToggle: string}}
      */
     function update(record) {
       var status = statusFor(stateNow(), strings);
@@ -322,11 +361,17 @@
       var panelDisabled = webUrlFromWsUrl(url) === undefined;
       setDisabled(record.panel, panelDisabled);
 
+      // The row offers the OPPOSITE of the current state: visible → 隐藏.
+      var panelVisible = panelVisibleNow();
+      var panelToggleLabel = panelVisible ? strings.panelHide : strings.panelShow;
+      setMenuLabel(record.panelToggle, panelToggleLabel);
+
       return {
         status: status.text,
         detail: url === undefined ? strings.noDshFound : url,
         toggle: enabled ? strings.togglePause : strings.toggleEnable,
         panelDisabled: panelDisabled,
+        panelToggle: panelToggleLabel,
       };
     }
 
@@ -398,6 +443,11 @@
       setMenuLabel(panel, strings.openPanel);
       appendSafe(popup, panel);
 
+      // Task P6: show/hide the docked assistant panel (label flips per click).
+      var panelToggle = el('menuitem', { 'class': 'dsh-zotero-panel-toggle' });
+      setMenuLabel(panelToggle, strings.panelShow);
+      appendSafe(popup, panelToggle);
+
       return {
         menu: menu,
         popup: popup,
@@ -407,6 +457,7 @@
         detail: detail,
         toggle: toggle,
         panel: panel,
+        panelToggle: panelToggle,
       };
     }
 
@@ -511,8 +562,10 @@
         detail: built.detail,
         toggle: built.toggle,
         panel: built.panel,
+        panelToggle: built.panelToggle,
         toggleHandler: null,
         panelHandler: null,
+        panelToggleHandler: null,
       };
 
       if (!appendSafe(menubar, built.menu)) {
@@ -563,9 +616,26 @@
         }
       };
 
+      record.panelToggleHandler = function () {
+        // The shell owns the real toggle (bootstrap writes the pref and
+        // refreshes); here we just command it once, then re-read the label so
+        // the row flips even if the callback is asynchronous.
+        try {
+          togglePanelFn();
+        } catch (error) {
+          log('dsh-zotero menu: togglePanel failed: ' + messageOf(error));
+        }
+        try {
+          update(record);
+        } catch (error) {
+          log('dsh-zotero menu: panelToggle refresh failed: ' + messageOf(error));
+        }
+      };
+
       try {
         built.toggle.addEventListener('command', record.toggleHandler);
         built.panel.addEventListener('command', record.panelHandler);
+        built.panelToggle.addEventListener('command', record.panelToggleHandler);
       } catch (error) {
         log('dsh-zotero menu: could not attach handlers: ' + messageOf(error));
       }
@@ -608,8 +678,16 @@
       } catch (_error) {
         // the element may already be gone with its window
       }
+      try {
+        if (record.panelToggleHandler && record.panelToggle) {
+          record.panelToggle.removeEventListener('command', record.panelToggleHandler);
+        }
+      } catch (_error) {
+        // the element may already be gone with its window
+      }
       record.toggleHandler = null;
       record.panelHandler = null;
+      record.panelToggleHandler = null;
 
       try {
         var parent = record.menu && record.menu.parentNode;
@@ -635,6 +713,7 @@
           log('dsh-zotero menu: status=' + summary.status
             + ' detail=' + summary.detail
             + ' toggle=' + summary.toggle
+            + ' panelToggle=' + summary.panelToggle
             + (summary.panelDisabled ? ' panel=disabled' : ''));
         } catch (error) {
           log('dsh-zotero menu: refresh failed: ' + messageOf(error));

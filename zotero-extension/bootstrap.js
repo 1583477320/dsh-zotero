@@ -28,10 +28,15 @@ var _mountedWindows = new Set();
 var _windowsToMount = new Set();
 var _discoveredWsUrl = undefined;
 
+/** Assistant panel shell (src/panel-shell.js, Task P6): one shell + its windows. */
+var _panelShell = null;
+var _shellMountedWindows = new Set();
+
 /** Pref namespace used by this extension (second arg `true` = not under extensions.zotero.). */
 var PREF_TOKEN = 'dsh-zotero.token';
 var PREF_LAST_CONFIG = 'dsh-zotero.lastConfigUrl';
 var PREF_ENABLED = 'dsh-zotero.enabled';
+var PREF_PANEL_VISIBLE = 'dsh-zotero.panelVisible';
 
 /** Shipped modules, in dependency order: protocol first, menu last. */
 var SHIPPED_MODULES = [
@@ -39,6 +44,7 @@ var SHIPPED_MODULES = [
   'src/discovery.js',
   'src/bridge-client.js',
   'src/tools.js',
+  'src/panel-shell.js',
   'src/menu.js',
 ];
 
@@ -93,8 +99,8 @@ function install(data, reason) {
 
 /**
  * Zotero calls this for each main window as it loads. Mount the menubar menu
- * into that window; if startup has not built the controller yet the window is
- * queued and flushed as soon as it exists.
+ * and the assistant panel into that window; if startup has not built the
+ * controller/shell yet the window is queued and flushed as soon as they exist.
  *
  * @param {{window: Window}} [payload] - bootstrap window payload.
  * @returns {void}
@@ -105,11 +111,17 @@ function onMainWindowLoad({ window } = {}) {
   } catch (error) {
     logError(error);
   }
+  try {
+    mountPanelShellForWindow(window || null);
+  } catch (error) {
+    logError(error);
+  }
 }
 
 /**
- * Zotero calls this as a main window unloads. Remove that window's menu and
- * every handler with it, so nothing survives the window it was built in.
+ * Zotero calls this as a main window unloads. Remove that window's menu,
+ * panel shell and every handler with it, so nothing survives the window it
+ * was built in.
  *
  * @param {{window: Window}} [payload] - bootstrap window payload.
  * @returns {void}
@@ -117,6 +129,11 @@ function onMainWindowLoad({ window } = {}) {
 function onMainWindowUnload({ window } = {}) {
   try {
     unmountMenuForWindow(window || null);
+  } catch (error) {
+    logError(error);
+  }
+  try {
+    unmountPanelShellForWindow(window || null);
   } catch (error) {
     logError(error);
   }
@@ -211,16 +228,37 @@ async function _doStartup(rootURI) {
     ctx.DSHZotero = globalThis.DSHZotero;
   }
   var ns = ctx.DSHZotero;
-  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.tools || !ns.menu) {
+  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.tools
+    || !ns.panelShell || !ns.menu) {
     throw new Error('shipped modules did not attach the DSHZotero namespace to the subscript target');
   }
   log('modules loaded: ' + SHIPPED_MODULES.join(', '));
 
-  // -- 5. menubar controller ------------------------------------------------
-  // Built before any await so the menu exists even if a later startup step
-  // fails. A guard keeps a retrying startup() from orphaning an already
-  // mounted controller (and drawing a second menu).
+  // -- 5. assistant panel shell + menubar controller ------------------------
+  // Built before any await so both UI pieces exist even if a later startup
+  // step fails. Guards keep a retrying startup() from orphaning already
+  // mounted UI (and drawing a second menu/panel).
   try {
+    // The shell is built first so the menu's isPanelVisible/togglePanel
+    // closures resolve a live shell from their very first refresh().
+    if (!_panelShell) {
+      _panelShell = ns.panelShell.createPanelShell({
+        // Fallback document for windows that arrive before their own
+        // .document is readable; mount() always prefers window.document.
+        document: _mainWindow ? _mainWindow.document : null,
+        strings: ns.menu.stringsForLocale(detectLocale()),
+        onToggleVisible: function (win, visible) {
+          writePanelVisiblePref(visible);
+          refreshMenus();
+        },
+        log: function (message) {
+          log(message);
+        },
+      });
+      log('assistant panel shell created (locale ' + detectLocale() + ')');
+    }
+    mountPanelShellForWindow(_mainWindow);
+
     if (!_menuController) {
       _menuController = ns.menu.createMenuController({
         strings: ns.menu.stringsForLocale(detectLocale()),
@@ -231,20 +269,37 @@ async function _doStartup(rootURI) {
           return _discoveredWsUrl;
         },
         openPanel: openDshPanel,
+        isPanelVisible: isAssistantPanelVisible,
+        togglePanel: toggleAssistantPanel,
         log: function (message) {
           log(message);
         },
       });
       log('menubar controller created (locale ' + detectLocale() + ')');
     }
-    // Windows whose onMainWindowLoad arrived before the controller existed.
-    flushPendingMenuMounts();
+    // Windows whose onMainWindowLoad arrived before the UI existed.
+    flushPendingMounts();
     // Zotero may call startup() after the main window is already open and
     // never fire onMainWindowLoad for it, so mount it explicitly.
     mountMenuForWindow(_mainWindow);
   } catch (error) {
     logError(error);
     _menuController = null;
+    if (_panelShell) {
+      try {
+        _shellMountedWindows.forEach(function (win) {
+          try {
+            _panelShell.unmount(win);
+          } catch (_unmountError) {
+            // best effort
+          }
+        });
+      } catch (_error) {
+        // best effort
+      }
+      _shellMountedWindows.clear();
+      _panelShell = null;
+    }
   }
 
   // -- 6. await full Zotero initialization --------------------------------
@@ -269,9 +324,11 @@ async function _doStartup(rootURI) {
   }
   seedWindowDependencies(ctx, _mainWindow);
 
-  // Retry the menubar mount against the fully built UI; mount() is idempotent
-  // per window, so this is a no-op when the early mount already succeeded.
+  // Retry the menubar mount and the panel shell against the fully built UI;
+  // both mounts are idempotent per window, so this is a no-op when the early
+  // mount already succeeded.
   mountMenuForWindow(_mainWindow);
+  mountPanelShellForWindow(_mainWindow);
 
   // -- 7. resolve host dependencies ---------------------------------------
   var WebSocketImpl = resolveWebSocket(ctx, _mainWindow);
@@ -752,6 +809,73 @@ function refreshMenus() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Assistant panel visibility (Task P6)
+// ---------------------------------------------------------------------------
+
+/**
+ * Saved panel visibility. Only an explicit `false` hides the panel, so a
+ * missing pref (fresh install) defaults to shown.
+ *
+ * @returns {boolean} true unless the user hid the panel.
+ */
+function readPanelVisiblePref() {
+  try {
+    return Zotero.Prefs.get(PREF_PANEL_VISIBLE, true) !== false;
+  } catch (_error) {
+    return true;
+  }
+}
+
+/** Persist the panel visibility; best effort and never blocks the UI. */
+function writePanelVisiblePref(value) {
+  try {
+    Zotero.Prefs.set(PREF_PANEL_VISIBLE, value === true, true);
+  } catch (error) {
+    log('could not persist ' + PREF_PANEL_VISIBLE + ': ' + messageOf(error));
+  }
+}
+
+/** Menu dep: is the assistant panel visible? (main window; false when absent). */
+function isAssistantPanelVisible() {
+  return _panelShell ? _panelShell.isVisible(_mainWindow) : false;
+}
+
+/**
+ * Menu dep: flip the assistant panel in the main window. The shell's own
+ * `onToggleVisible` then writes the pref and refreshes every menu.
+ *
+ * @returns {void}
+ */
+function toggleAssistantPanel() {
+  if (!_panelShell || !_mainWindow) return;
+  try {
+    _panelShell.setVisible(_mainWindow, !_panelShell.isVisible(_mainWindow));
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/**
+ * Apply the saved visibility to one freshly mounted window. Skipped when the
+ * shell already matches the pref, so startup does not emit a redundant toggle
+ * (the pref is written only on real user toggles).
+ *
+ * @param {object} win - target window.
+ * @returns {void}
+ */
+function applySavedPanelVisibility(win) {
+  if (!_panelShell || !win) return;
+  try {
+    var saved = readPanelVisiblePref();
+    if (_panelShell.isVisible(win) !== saved) {
+      _panelShell.setVisible(win, saved);
+    }
+  } catch (error) {
+    logError(error);
+  }
+}
+
 /**
  * Mount the menu into one window. Windows that arrive before the controller
  * exists are queued in `_windowsToMount` and flushed by startup().
@@ -777,13 +901,41 @@ function mountMenuForWindow(win) {
   return false;
 }
 
-/** Mount every window that queued up before the controller was built. */
-function flushPendingMenuMounts() {
+/**
+ * Mount the assistant panel shell into one window and apply the saved
+ * visibility. Windows that arrive before the shell exists share the same
+ * `_windowsToMount` queue as the menu, so one flush covers both.
+ *
+ * @param {object|null} win - target window.
+ * @returns {boolean} true when the shell now has a mount for this window.
+ */
+function mountPanelShellForWindow(win) {
+  if (!win) return false;
+  if (!_panelShell) {
+    _windowsToMount.add(win);
+    return false;
+  }
+  try {
+    var record = _panelShell.mount(win);
+    if (record) {
+      _shellMountedWindows.add(win);
+      applySavedPanelVisibility(win);
+      return true;
+    }
+  } catch (error) {
+    logError(error);
+  }
+  return false;
+}
+
+/** Mount every window that queued up before the menu controller / shell were built. */
+function flushPendingMounts() {
   if (_windowsToMount.size === 0) return;
   var pending = Array.from(_windowsToMount);
   _windowsToMount.clear();
   for (var i = 0; i < pending.length; i++) {
     mountMenuForWindow(pending[i]);
+    mountPanelShellForWindow(pending[i]);
   }
 }
 
@@ -794,6 +946,24 @@ function unmountMenuForWindow(win) {
   _mountedWindows.delete(win);
   try {
     if (_menuController) _menuController.unmount(win);
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/**
+ * Remove the assistant panel from one window; safe for unknown or
+ * already-unmounted windows. Does not touch the visibility pref.
+ *
+ * @param {object|null} win - target window.
+ * @returns {void}
+ */
+function unmountPanelShellForWindow(win) {
+  if (!win) return;
+  _windowsToMount.delete(win);
+  _shellMountedWindows.delete(win);
+  try {
+    if (_panelShell) _panelShell.unmount(win);
   } catch (error) {
     logError(error);
   }
@@ -924,6 +1094,25 @@ async function _doShutdown() {
   _windowsToMount.clear();
   _menuController = null;
 
+  // 1b. Unmount the assistant panel shell from every window (removes the
+  //     splitter, panel, stylesheet and handlers) and drop the reference so
+  //     any late toggle callback becomes an immediate no-op.
+  try {
+    if (_panelShell) {
+      _shellMountedWindows.forEach(function (win) {
+        try {
+          _panelShell.unmount(win);
+        } catch (error) {
+          logError(error);
+        }
+      });
+    }
+  } catch (error) {
+    logError(error);
+  }
+  _shellMountedWindows.clear();
+  _panelShell = null;
+
   // 2. Stop the bridge client (also clears its hello/watchdog/reconnect timers).
   try {
     await stopClientSafely();
@@ -997,7 +1186,7 @@ async function _doShutdown() {
  * @returns {Promise<void>}
  */
 async function uninstall(data, reason) {
-  var prefs = [PREF_TOKEN, PREF_LAST_CONFIG, PREF_ENABLED];
+  var prefs = [PREF_TOKEN, PREF_LAST_CONFIG, PREF_ENABLED, PREF_PANEL_VISIBLE];
   for (var i = 0; i < prefs.length; i++) {
     try {
       if (typeof Zotero !== 'undefined' && Zotero && Zotero.Prefs) {

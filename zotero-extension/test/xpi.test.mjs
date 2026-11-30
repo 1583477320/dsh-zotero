@@ -9,7 +9,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const outPath = path.join(root, 'dist', 'dsh-zotero.xpi');
 
-/** The nine files the XPI must carry. */
+/** The ten files the XPI must carry. */
 const EXPECTED_FILES = [
   'manifest.json',
   'bootstrap.js',
@@ -19,10 +19,11 @@ const EXPECTED_FILES = [
   'src/discovery.js',
   'src/bridge-client.js',
   'src/tools.js',
+  'src/panel-shell.js',
   'src/menu.js',
 ];
 
-test('build produces a readable XPI containing exactly the nine shipped files', async () => {
+test('build produces a readable XPI containing exactly the ten shipped files', async () => {
   const summary = await buildXpi({ outPath });
   assert.equal(summary.fileCount, EXPECTED_FILES.length);
   assert.ok(fs.existsSync(outPath));
@@ -58,8 +59,8 @@ test('the zip is self-describing: EOCD counts match the central directory', asyn
   await buildXpi({ outPath });
   const buf = fs.readFileSync(outPath);
   const entries = readZipEntries(buf);
-  assert.equal(entries.length, 9);
+  assert.equal(entries.length, 10);
   // A ZIP ends with the 22-byte end-of-central-directory record.
   assert.equal(buf.readUInt32LE(buf.length - 22), 0x06054b50);
-  assert.equal(buf.readUInt16LE(buf.length - 22 + 10), 9, 'EOCD entry count');
+  assert.equal(buf.readUInt16LE(buf.length - 22 + 10), 10, 'EOCD entry count');
 });
