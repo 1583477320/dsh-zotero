@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="dsh Zotero bridge">
+  <title>dsh Zotero bridge</title>
+  <!-- Rounded badge with an original stylised Z and a small bridge node. -->
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#1f6feb"/>
+  <path d="M34 38 H94 L50 90 H96" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="96" cy="90" r="9" fill="#ffd33d"/>
+  <circle cx="96" cy="90" r="9" fill="none" stroke="#1f6feb" stroke-width="4"/>
+</svg>

@@ -1,0 +1,20 @@
+# dsh-zotero 独立 workspace：Zotero 扩展与 dsh 桥接插件自包含安装。
+packages:
+  - bridge-zotero
+  - zotero-extension
+
+# DSH peer providers 由根 package.json 提供，统一使用 0.2.2-rc.2。
+autoInstallPeers: false
+
+# dsh 运行时与扩展构建依赖这些受信任包的安装脚本。
+allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
+  '@google/genai': true
+  esbuild: true
+  koffi: true
+  node-pty: true
+  protobufjs: true
+
+# 内测版 @deepseek-ai 包需要在发布后立即安装。
+minimumReleaseAgeExclude:
+  - '@deepseek-ai/*'

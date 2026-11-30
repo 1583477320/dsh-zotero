@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Zotero bridge",
+    "description": "Connects a local dsh to your Zotero library so the model can read and write items, collections, and notes."
+  }
+}

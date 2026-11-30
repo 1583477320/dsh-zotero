@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-zotero-bridge
+      name: dsh-zotero-bridge
+      config:
+        token: !!js process.env.DSH_ZOTERO_TOKEN
