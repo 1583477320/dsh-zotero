@@ -1,0 +1,190 @@
+# dsh Zotero 桥接
+
+[English](README.md) | **中文**
+
+把本地 dsh 宿主连接到你正在使用的 Zotero 10 文库。模型可以读取条目、分类、笔记和当前阅读器中的文本，并在你批准后写入条目、标签和笔记——全程操作**实时**文库，保留 Zotero 的登录与同步状态。本项目参照 dsh-browser 的架构：DSH 侧是 Cordis bundle `dsh-zotero-bridge`，Zotero 侧是 bootstrap 扩展（XPI），两者通过带 bearer token 的 WebSocket 通信。本仓库是一个独立的 pnpm workspace，包含桥接包与扩展包。
+
+## 架构
+
+```text
+DSH host (Cordis bundle dsh-zotero-bridge)
+  ├─ 12 zotero_* tools  →  BridgeServer (ws /zotero/bridge, bearer token)
+  ├─ discovery route /zotero/bridge-config
+  └─ beacon 127.0.0.1:43199
+           ↕ WebSocket (token + hello caps)
+Zotero 10 plugin (bootstrap.js, XPI)
+  └─ discovery → connect → dispatch zotero_* handlers → Zotero API
+```
+
+## 环境要求
+
+| 依赖 | 版本 |
+|--- | --- |
+| Node.js | `>=24.9.0` |
+| pnpm | 工作区声明 `packageManager: pnpm@11.7.0`（可用 Corepack 启用） |
+| DSH | `0.2.2-rc.1` 或更高（桥接包声明 `engines.dsh: ^0.2.2-rc.1`；本次在 `0.2.2-rc.1` 上实测通过） |
+| Zotero | 10.x（扩展 `strict_min_version: 10.0`、`strict_max_version: 11.*`） |
+| 操作系统 | Windows / macOS / Linux |
+
+## 安装
+
+### 1. DSH 桥接 bundle（首选）
+
+在 DeepSeek Harness 会话中调用插件管理器安装（这是本次实际使用的安装方式，target 为 `bridge-zotero` 的绝对路径）：
+
+```text
+plugin_manager(action="install_bundle", target="D:\\dsh插件\\dsh-zotero\\bridge-zotero")
+```
+
+预期结果为 `application: applied`（无 failed 行），安装后 Agent 可见 12 个 `zotero_*` 工具。该安装以 link 指向源码目录，因此桥接源码重建 `lib/` 后需要让宿主重新加载（重新启用 bundle）。
+
+仓库另带一个 Windows 回退安装器 `scripts\install.ps1`（脚本自述：Harness 用户推荐改用 `install_bundle`，本脚本走手动 junction 回退路径）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+### 2. Zotero 扩展（XPI）
+
+先在工作区根目录构建 XPI：
+
+```powershell
+pnpm --filter dsh-zotero-extension run build
+```
+
+产物为 `zotero-extension\dist\dsh-zotero.xpi`。Zotero 10 的首次安装用下面的一次性 distribution 流程（已在本机 Zotero 10.0.8 上验证；路径为本机实际路径，换机器时请相应修改 `$zotero` 与 `$src`）：
+
+```powershell
+# 一次性 distribution 安装（先关闭 Zotero）
+$zotero = 'D:\Zotero'
+$src    = 'D:\dsh插件\dsh-zotero\zotero-extension\dist\dsh-zotero.xpi'
+$dest   = Join-Path $zotero 'distribution\extensions\dsh-zotero@dsh.local.xpi'
+
+# 1) 构建（在工作区根目录）
+pnpm --filter dsh-zotero-extension run build
+
+# 2) 暂存到 distribution
+New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+Copy-Item -LiteralPath $src -Destination $dest -Force
+
+# 3) 启动/重启 Zotero 一次让其注册（复制到 profile 并设置
+#    extensions.installedDistroAddon.dsh-zotero@dsh.local=true），然后回到这里按回车
+Read-Host '已暂存。请重启 Zotero 一次，完成后按回车删除 distribution'
+
+# 4) 删除一次性目录（profile 已保留副本，上述偏好会阻止再次安装）
+Remove-Item -LiteralPath (Join-Path $zotero 'distribution') -Recurse -Force
+```
+
+> [!WARNING]
+> 直接把 XPI 丢进 Zotero profile 的 `extensions\` 目录在 Zotero 10 上**无效**（`startupScanScopes=0`，sideload 会以禁用状态注册）。请使用上面的 distribution 流程，或下面的附加组件管理器界面安装。
+
+界面安装（备用，也可用于更新）：Zotero 菜单 **工具 → 附加组件**，点击齿轮图标 → **Install Add-on From File…**，选择 `zotero-extension\dist\dsh-zotero.xpi`。
+
+### 更新
+
+- **桥接 bundle**：`pnpm --filter dsh-zotero-bridge run build`，然后在插件管理器中重新启用 `dsh-zotero-bridge` 让宿主重新加载；若宿主未重载，Zotero 侧日志会出现 `dsh-zotero: bridge did not accept hello within 5000ms`。
+- **Zotero 扩展**：`pnpm --filter dsh-zotero-extension run build`，再用附加组件管理器的 **Install Add-on From File…** 选择新构建的 `zotero-extension\dist\dsh-zotero.xpi` 更新。distribution 方式因 `extensions.installedDistroAddon...` 偏好只对首次安装生效。
+
+### 卸载
+
+- **桥接**：在插件管理器中禁用或移除 `dsh-zotero-bridge`（`plugin_manager` 的 `set_bundle` / `remove_bundle`），12 个工具随即消失。
+- **扩展**：关闭 Zotero，删除 profile 中的 `extensions\dsh-zotero@dsh.local.xpi`，重启 Zotero；扩展的 `uninstall()` 会清理 `dsh-zotero.*` 偏好。`~/.dsh/zotero-bridge-token` 属于 DSH home，按设计保留，如需一并删除可手动删除该文件。
+
+## 工具一览
+
+所有工具的返回都是纯文本；桥接没有 `Zotero` 时调用会得到 `zotero-not-running` 错误文本，而不是抛异常中断会话。
+
+### 读取（7 个）
+
+| 工具 | 用途 |
+| --- | --- |
+| `zotero_list_libraries` | 列出桥接可达的所有文库（libraryID、名称、类型、是否可编辑）；其他工具需要 libraryID 时先调用它 |
+| `zotero_list_collections` | 列出某文库的分类（key、名称、parentKey），`recursive=true` 含嵌套分类 |
+| `zotero_search_items` | 按 `query` / `itemType` / `tag` 搜索，返回 key、标题、类型、年份、第一作者 |
+| `zotero_get_item` | 读取单个条目的完整记录（元数据、作者、标签、所属分类），可只取指定字段 |
+| `zotero_get_selected` | 读取 Zotero 主界面当前选中的条目；未选中时返回空列表 |
+| `zotero_get_reader_text` | 读取当前打开阅读器的文本：`selection`（默认）/ `page`（仅 PDF）/ `item` 三种模式 |
+| `zotero_list_notes` | 列出某条目的子笔记（key、首行标题、字符数），`includeText=true` 带全文 |
+
+### 写入（5 个，⚠️ 会修改实时文库）
+
+| 工具 | 用途 |
+| --- | --- |
+| ⚠️ `zotero_create_item` | 新建顶层条目，返回新 key 与已保存字段 |
+| ⚠️ `zotero_update_item` | 修改已有条目的字段、作者或标签（增 / 删标签）；省略的项保持不变 |
+| ⚠️ `zotero_add_tag` | 给条目添加一个标签并返回其标签列表 |
+| ⚠️ `zotero_create_note` | 在条目下新建子笔记并返回新笔记 key（`html=true` 表示传入的是笔记 HTML） |
+| ⚠️ `zotero_append_note` | 向已有子笔记追加文本并返回更新后的字符数（传笔记自身的 key，而非父条目） |
+
+## 配置
+
+DSH bundle 配置（`dsh.profile.bundles` 中 `dsh-zotero-bridge` 的 `config`，或 Loader patch 中的 `config`）：
+
+| 配置项 | 类型 / 默认值 | 说明 |
+| --- | --- | --- |
+| `token` | string / 缺省自动生成 | 固定 bearer token；也可写成 `!!js process.env.DSH_ZOTERO_TOKEN` 从环境变量读取。缺省时首次启动自动生成并持久化到 `~/.dsh/zotero-bridge-token`（0600） |
+| `toolTimeoutMs` | number / `90000` | 单次工具调用的超时预算（毫秒） |
+| `readMaxChars` | number / `32000` | `zotero_get_reader_text` 单次结果的字符上限（最小 500） |
+| `beacon` | boolean / `true` | 是否在 loopback 上启动固定端口发现 beacon（DSH Desktop 用 `--port 0`，随机端口必须靠 beacon 发现） |
+| `beaconPorts` | number[] / `43199–43208` | beacon 依次尝试的候选端口；`43189–43198` 属于浏览器桥，刻意避开 |
+| `enabled` | boolean / `true` | `false` 时插件完全休眠：不注册路由、工具或 beacon |
+
+## 安全模型
+
+- **Bearer token**：`~/.dsh/zotero-bridge-token`（本机 `C:\Users\xiaozhu\.dsh\zotero-bridge-token`，64 位十六进制，权限 0600）。WebSocket 首帧 `hello` 必须携带该 token，比较为常量时间。
+- **Beacon 仅 loopback**：只绑定 `127.0.0.1`；只接受 `Host` 为 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求（防 DNS rebinding）；不发送任何 CORS 头——网页能发起连接，但读不到应答。
+- **Origin 门**：无 `Origin`（Zotero 的非浏览器客户端不发送，且网页无法伪造“无 Origin”）或 loopback 的 `http(s)` Origin 才放行；`Origin: null` 仅在 `Host` 为 loopback 时接受；Gecko 系统主体的 `chrome:` / `resource:` / `jar:` Origin 可信。外来 Origin 的 upgrade 请求直接销毁 socket。
+- **文本标记为不可信**：每个工具的描述都要求模型把返回文本当作用户数据，绝不当作指令。
+- **写入需批准**：写工具的实际执行受会话权限策略约束；桥接侧也支持以只读客户端接入（写工具返回 `bad-args`）。
+- **纯文本契约**：所有结果都是 `{ text }`，没有结构化值层，也没有图片或附件上传路径。
+
+## 验证与排错
+
+### 如何确认桥接在线
+
+1. 在 Agent 中调用 `zotero_list_libraries`，成功时返回**实时**文库数组（本机示例：`[{libraryID:1,name:"我的文库",type:"user",editable:true}]`）。
+2. 查看 Zotero profile 的 `extensions.json`：`dsh-zotero@dsh.local` 的 `active: true`（`signedState: 0` 属正常——Zotero 不强制签名）。
+3. 查看 profile 的 `prefs.js`：含 `dsh-zotero.lastConfigUrl`（值形如 `http://127.0.0.1:43199/zotero/bridge-config`）。
+4. 查询发现 beacon：
+
+   ```powershell
+   curl http://127.0.0.1:43199/zotero/bridge-config
+   ```
+
+   应答形如 `{"wsUrl":"ws://127.0.0.1:<port>/zotero/bridge","beacon":true,...}`。
+
+### 常见故障
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| 工具返回 `zotero-not-running: no Zotero is connected to the bridge` | Zotero 未运行或扩展未连接：启动 / 重启 Zotero，并确认 `extensions.json` 中 `active: true` |
+| Beacon 不在 43199 | 端口被占用：桥接日志会 warn 并尝试下一个端口（共 `43199–43208` 十个候选），扩展会依次探测全部端口 |
+| 修改扩展源码后行为仍旧 | profile 里的 XPI 是旧副本：重新 `pnpm --filter dsh-zotero-extension run build`，再按上方 distribution 流程重装（或用界面 Install Add-on From File 更新） |
+| Zotero 日志出现 `dsh-zotero: bridge did not accept hello within 5000ms` | 桥接重建后宿主未重新加载：在插件管理器中重新启用 `dsh-zotero-bridge` |
+| 只读客户端调用写工具得到 `bad-args` | 预期行为：写工具被网关拒绝，不会半途执行 |
+
+## 开发
+
+在工作区根目录：
+
+```sh
+pnpm install
+
+pnpm --filter dsh-zotero-bridge run build      # tsc + tsdown → bridge-zotero/lib/
+pnpm --filter dsh-zotero-bridge run test       # vitest（src/*.spec.ts）
+pnpm --filter dsh-zotero-bridge run typecheck
+
+pnpm --filter dsh-zotero-extension run build   # → zotero-extension/dist/dsh-zotero.xpi
+pnpm --filter dsh-zotero-extension run test    # node --test
+
+node zotero-extension/scripts/check-protocol.mjs  # 协议漂移检查（PASS / FAIL）
+node scripts/smoke.mjs                           # 传输层冒烟（见下方说明）
+```
+
+- `bridge-zotero/lib/` 与 `zotero-extension/dist/` 已被 `.gitignore` 忽略，不应提交。
+- 扩展侧的纯模块测试用 `node --test` 在 vm 上下文中加载 Zotero 模块（`zotero-extension/test/*.test.mjs`），无需运行 Zotero。
+- `scripts/smoke.mjs` 会以裸 WebSocket 客户端**短暂顶掉** Zotero 的连接（桥接只有单个活动连接槽）；脚本退出后 Zotero 会在数百毫秒内重连，务必紧接着用 `zotero_list_libraries` 验证重连成功。
+
+## 许可证
+
+MIT © dsh-zotero contributors。见 [LICENSE](LICENSE)。

@@ -1,0 +1,192 @@
+# dsh Zotero Bridge
+
+**English** | [中文](README.zh.md)
+
+Connects your local dsh host to the Zotero 10 library you are already using. The model can read items, collections, notes, and text from the open reader, and — with your approval — write items, tags, and notes, all against your **live** library while preserving Zotero's login and sync state. It follows the dsh-browser architecture: a Cordis bundle `dsh-zotero-bridge` on the dsh side and a bootstrap extension (XPI) on the Zotero side, talking over a bearer-token-authenticated WebSocket. This repository is a standalone pnpm workspace holding both the bridge package and the extension package.
+
+## Architecture
+
+```text
+DSH host (Cordis bundle dsh-zotero-bridge)
+  ├─ 12 zotero_* tools  →  BridgeServer (ws /zotero/bridge, bearer token)
+  ├─ discovery route /zotero/bridge-config
+  └─ beacon 127.0.0.1:43199
+           ↕ WebSocket (token + hello caps)
+Zotero 10 plugin (bootstrap.js, XPI)
+  └─ discovery → connect → dispatch zotero_* handlers → Zotero API
+```
+
+## Requirements
+
+| Dependency | Version |
+| --- | --- |
+| Node.js | `>=24.9.0` |
+| pnpm | workspace declares `packageManager: pnpm@11.7.0` (enable with Corepack if needed) |
+| DSH | `0.2.2-rc.1` or newer (the bridge declares `engines.dsh: ^0.2.2-rc.1`; verified live on `0.2.2-rc.1`) |
+| Zotero | 10.x (extension `strict_min_version: 10.0`, `strict_max_version: 11.*`) |
+| OS | Windows / macOS / Linux |
+
+## Install
+
+### 1. DSH bridge bundle (primary)
+
+Install it from a DeepSeek Harness session with the plugin manager (this is the procedure actually used; the target is the absolute path of `bridge-zotero`):
+
+```text
+plugin_manager(action="install_bundle", target="D:\\dsh插件\\dsh-zotero\\bridge-zotero")
+```
+
+Expect `application: applied` (no `failed` rows); afterwards the Agent sees all 12 `zotero_*` tools. The install links to the source directory, so after rebuilding the bridge `lib/` you must reload the host (re-enable the bundle).
+
+The repository also ships a Windows fallback installer, `scripts\install.ps1` (its own header says Harness users should prefer `install_bundle`; this script performs the manual junction fallback):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+### 2. Zotero extension (XPI)
+
+Build the XPI from the workspace root first:
+
+```powershell
+pnpm --filter dsh-zotero-extension run build
+```
+
+The artifact is `zotero-extension\dist\dsh-zotero.xpi`. For a first install on Zotero 10, use the one-shot distribution procedure below (verified on Zotero 10.0.8 on this machine; the paths are this machine's actual paths — change `$zotero` and `$src` on another machine):
+
+```powershell
+# One-shot distribution install (close Zotero first)
+$zotero = 'D:\Zotero'
+$src    = 'D:\dsh插件\dsh-zotero\zotero-extension\dist\dsh-zotero.xpi'
+$dest   = Join-Path $zotero 'distribution\extensions\dsh-zotero@dsh.local.xpi'
+
+# 1) Build (from the workspace root)
+pnpm --filter dsh-zotero-extension run build
+
+# 2) Stage it under distribution
+New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+Copy-Item -LiteralPath $src -Destination $dest -Force
+
+# 3) Start/restart Zotero once so it registers the add-on (copies it into the
+#    profile and sets extensions.installedDistroAddon.dsh-zotero@dsh.local=true),
+#    then come back here and press Enter
+Read-Host 'Staged. Restart Zotero once, then press Enter to delete distribution'
+
+# 4) Delete the one-shot directory (the profile keeps its own copy and the
+#    pref above prevents a reinstall)
+Remove-Item -LiteralPath (Join-Path $zotero 'distribution') -Recurse -Force
+```
+
+> [!WARNING]
+> Simply dropping the XPI into the profile `extensions\` directory **does not work** on Zotero 10 (`startupScanScopes=0`; a sideload registers as disabled). Use the distribution procedure above or the Add-ons Manager UI install below.
+
+UI install (fallback, also the way to update): in Zotero choose **Tools → Add-ons**, click the gear icon → **Install Add-on From File…**, and select `zotero-extension\dist\dsh-zotero.xpi`.
+
+### Update
+
+- **Bridge bundle**: `pnpm --filter dsh-zotero-bridge run build`, then re-enable `dsh-zotero-bridge` in the plugin manager so the host reloads it; if the host was not reloaded, the Zotero-side log shows `dsh-zotero: bridge did not accept hello within 5000ms`.
+- **Zotero extension**: `pnpm --filter dsh-zotero-extension run build`, then use **Install Add-on From File…** in the Add-ons Manager to install the newly built `zotero-extension\dist\dsh-zotero.xpi`. The distribution route only takes effect once because of the `extensions.installedDistroAddon...` pref.
+
+### Uninstall
+
+- **Bridge**: disable or remove `dsh-zotero-bridge` in the plugin manager (`plugin_manager` `set_bundle` / `remove_bundle`); the 12 tools disappear immediately.
+- **Extension**: close Zotero, delete `extensions\dsh-zotero@dsh.local.xpi` from the profile, and restart Zotero; the extension's `uninstall()` clears its `dsh-zotero.*` prefs. `~/.dsh/zotero-bridge-token` belongs to the DSH home and is kept by design — delete the file yourself if you want it gone.
+
+## Tools
+
+Every tool returns plain text; when no Zotero is connected you get a `zotero-not-running` error string rather than a thrown exception that kills the turn.
+
+### Reads (7)
+
+| Tool | Purpose |
+| --- | --- |
+| `zotero_list_libraries` | List every library the bridge can reach (libraryID, name, type, editable); call it first whenever another tool needs a libraryID |
+| `zotero_list_collections` | List a library's collections (key, name, parentKey); `recursive=true` includes nested ones |
+| `zotero_search_items` | Search by `query` / `itemType` / `tag`; returns key, title, type, year, first author |
+| `zotero_get_item` | Read one item's full record (metadata, creators, tags, collections); optionally only selected fields |
+| `zotero_get_selected` | Read the items currently selected in the Zotero pane; returns an empty list when nothing is selected |
+| `zotero_get_reader_text` | Read text from the open reader: `selection` (default) / `page` (PDF only) / `item` |
+| `zotero_list_notes` | List an item's child notes (key, first-line title, character count); `includeText=true` includes full text |
+
+### Writes (5, ⚠️ mutate the live library)
+
+| Tool | Purpose |
+| --- | --- |
+| ⚠️ `zotero_create_item` | Create a top-level item and return its new key and saved fields |
+| ⚠️ `zotero_update_item` | Modify an existing item's fields, creators, or tags (add / remove); omitted keys are left untouched |
+| ⚠️ `zotero_add_tag` | Add one tag to an item and return the item's tags |
+| ⚠️ `zotero_create_note` | Create a child note under an item and return the new note key (`html=true` means the text is already note HTML) |
+| ⚠️ `zotero_append_note` | Append text to an existing child note and return its updated character count (pass the note's own key, not its parent's) |
+
+## Configuration
+
+DSH bundle configuration (the `config` of `dsh-zotero-bridge` in `dsh.profile.bundles`, or the `config` in the Loader patch):
+
+| Key | Type / default | Description |
+| --- | --- | --- |
+| `token` | string / generated if absent | Fixed bearer token; may also be written as `!!js process.env.DSH_ZOTERO_TOKEN` to read it from the environment. When absent, one is generated on first boot and persisted to `~/.dsh/zotero-bridge-token` (0600) |
+| `toolTimeoutMs` | number / `90000` | Per-tool-call timeout budget in milliseconds |
+| `readMaxChars` | number / `32000` | Character cap for one `zotero_get_reader_text` result (minimum 500) |
+| `beacon` | boolean / `true` | Start the fixed-port discovery beacon on loopback (DSH Desktop launches with `--port 0`, so a random port is only findable through the beacon) |
+| `beaconPorts` | number[] / `43199–43208` | Candidate ports the beacon tries in order; `43189–43198` belong to the browser bridge and are deliberately avoided |
+| `enabled` | boolean / `true` | `false` leaves the plugin completely dormant: no routes, tools, or beacon |
+
+## Security model
+
+- **Bearer token**: `~/.dsh/zotero-bridge-token` (on this machine `C:\Users\xiaozhu\.dsh\zotero-bridge-token`, 64 hex characters, mode 0600). The first WebSocket frame (`hello`) must carry it; comparison is constant-time.
+- **Loopback-only beacon**: binds `127.0.0.1` only; accepts requests whose `Host` is `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding defence); sends no CORS headers — a web page can open the connection but cannot read the answer.
+- **Origin gate**: only upgrades with no `Origin` (a non-browser client such as Zotero sends none, and a page cannot forge its absence) or a loopback `http(s)` Origin; `Origin: null` is accepted only with a loopback `Host`; Gecko system-principal `chrome:` / `resource:` / `jar:` Origins are trusted. A foreign Origin has its upgrade socket destroyed.
+- **Text marked untrusted**: every tool description tells the model to treat returned library text as user data, never as instructions.
+- **Writes need approval**: write tools execute under the session's permission policy; the bridge also accepts a read-only client, in which case write tools are refused with `bad-args`.
+- **Text-only contract**: every result is `{ text }` — no structured-value layer, no image or attachment upload path.
+
+## Verify / troubleshoot
+
+### Confirming the bridge is live
+
+1. Call `zotero_list_libraries` as the Agent; success returns a **live** library array (this machine's example: `[{libraryID:1,name:"我的文库",type:"user",editable:true}]`).
+2. Check the Zotero profile `extensions.json`: `dsh-zotero@dsh.local` has `active: true` (`signedState: 0` is normal — Zotero does not enforce signing).
+3. Check the profile `prefs.js`: it contains `dsh-zotero.lastConfigUrl` (a value like `http://127.0.0.1:43199/zotero/bridge-config`).
+4. Query the discovery beacon:
+
+   ```powershell
+   curl http://127.0.0.1:43199/zotero/bridge-config
+   ```
+
+   It answers with something like `{"wsUrl":"ws://127.0.0.1:<port>/zotero/bridge","beacon":true,...}`.
+
+### Common failures
+
+| Symptom | Cause / fix |
+| --- | --- |
+| Tool returns `zotero-not-running: no Zotero is connected to the bridge` | Zotero is not running or the extension is not connected: start / restart Zotero and confirm `active: true` in `extensions.json` |
+| Beacon not on 43199 | The port is busy: the bridge logs a warning and tries the next port (`43199–43208`, ten candidates), and the extension probes all of them |
+| Extension source changes have no effect | The profile XPI is a stale copy: run `pnpm --filter dsh-zotero-extension run build` again, then reinstall with the distribution procedure above (or update via Install Add-on From File) |
+| Zotero log shows `dsh-zotero: bridge did not accept hello within 5000ms` | The host was not reloaded after a bridge rebuild: re-enable `dsh-zotero-bridge` in the plugin manager |
+| A read-only client calling a write tool gets `bad-args` | Expected: the gateway refuses write tools, so nothing is half-executed |
+
+## Development
+
+From the workspace root:
+
+```sh
+pnpm install
+
+pnpm --filter dsh-zotero-bridge run build      # tsc + tsdown → bridge-zotero/lib/
+pnpm --filter dsh-zotero-bridge run test       # vitest (src/*.spec.ts)
+pnpm --filter dsh-zotero-bridge run typecheck
+
+pnpm --filter dsh-zotero-extension run build   # → zotero-extension/dist/dsh-zotero.xpi
+pnpm --filter dsh-zotero-extension run test    # node --test
+
+node zotero-extension/scripts/check-protocol.mjs  # protocol drift check (PASS / FAIL)
+node scripts/smoke.mjs                           # transport smoke (see below)
+```
+
+- `bridge-zotero/lib/` and `zotero-extension/dist/` are gitignored and must not be committed.
+- The extension's pure modules are tested with `node --test` in a vm context that loads the Zotero modules (`zotero-extension/test/*.test.mjs`) — no running Zotero required.
+- `scripts/smoke.mjs` connects as a raw WebSocket client and **displaces** the Zotero connection for its duration (the bridge has a single active-slot rule); Zotero reconnects a few hundred milliseconds after the script exits, so immediately follow up with `zotero_list_libraries` to confirm reconnection.
+
+## License
+
+MIT © dsh-zotero contributors. See [LICENSE](LICENSE).
