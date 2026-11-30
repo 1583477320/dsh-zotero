@@ -389,9 +389,19 @@ describe('resolveHostApi', () => {
     ) => HostApi | undefined>('resolveHostApi')
     expect(resolve).toBeDefined()
 
-    const invoke = vi.fn(async (_request: { method: string }) => ({ ok: true, value: ['s1'] }))
+    // In-process `invoke` is NOT envelope-wrapped: it returns the raw
+    // business result, which the adapter wraps as { ok: true, value }.
+    const invoke = vi.fn(async (_request: { method: string }) => ['s1'])
     const gateway = { invoke }
-    const connection = { createPeer: vi.fn(() => ({ close: vi.fn() })) }
+    // rc.1: `createPeer` must return the structural Peer the gateway's
+    // `assertPeerLive` reads (`peer.signal`), not a legacy `{close}` handle.
+    const connection = {
+      createPeer: vi.fn(() => ({
+        signal: new AbortController().signal,
+        principal: { kind: 'owner' },
+        interactions: 'answer',
+      })),
+    }
     const logger: PanelLogger = { info: vi.fn(), warn: vi.fn() }
     const get = vi.fn((key: string): unknown => {
       if (key === 'typertGateway') return gateway
@@ -414,9 +424,10 @@ describe('resolveHostApi', () => {
     expect(result).toEqual({ ok: true, value: ['s1'] })
     expect(invoke).toHaveBeenCalledOnce()
     expect(invoke.mock.calls[0]![0]).toMatchObject({
-      method: 'session.list',
-      params: { limit: 2 },
-      payload: { limit: 2 },
+      namespace: 'session',
+      method: 'list',
+      args: { _request: { limit: 2 } },
+      peer: { signal: expect.any(AbortSignal) },
     })
   })
 

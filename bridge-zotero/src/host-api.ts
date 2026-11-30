@@ -1,44 +1,62 @@
 /**
  * Structural adapter between the BridgeServer's side-panel RPC surface and the
- * DSH host's `typertGateway`/`connection` services (Task P2 of the chat side
- * panel plan).
+ * DSH host's `typertGateway`/`connection` services (Task P2, corrected in P10).
  *
- * The module is deliberately dependency-free apart from
- * {@link RespondResult}, {@link PANEL_RPC_METHODS}, and
- * {@link isPanelRpcMethod} in {@link ./protocol}: it imports NO
- * `@deepseek-ai/dsh-api-gateway` package, so the plugin stays loadable on a
- * host whose composition omits the gateway (the tool-dispatch path keeps
- * working there). Every collaborator is therefore duck-typed through the
- * small interfaces below.
+ * The module stays dependency-free apart from `protocol`: it imports NO
+ * `@deepseek-ai/*` gateway package, so the plugin stays loadable on a host
+ * whose composition omits the gateway and the tool-dispatch path keeps
+ * working there. Every collaborator is duck-typed through the interfaces below.
  *
- * No gateway interaction may throw into the BridgeServer: a rejected
- * `call()` would be answered with a protocol error and close the panel's
- * socket, and a rejected `events()` iteration would kill the server-push
- * pump. Both paths normalize failures into values; `respond()` degrades to
- * `{ accepted: false }` so the panel never sees a crash.
+ * ---------------------------------------------------------------------------
+ * P10 CORRECTION — the rc.1 invoke contract (verified against the installed
+ * gateway `@deepseek-ai/dsh-api-gateway/lib/types/index.js`, package hash
+ * 6eff3a09, same copy dsh-browser resolves):
  *
- * DSH rc.1's gateway surface was verified live (`invoke`, `stream`,
- * `wireStream.open(endpoint, payload, uplink, peer, signal)`,
- * `connection.createPeer({ principal, interactions })`) but its TypeScript
- * spellings are not committed here, so three shapes are hedged:
+ * `gateway.invoke(request)` runs `prepareInvocation()` (L566-626) which does,
+ * in order:
  *
- * - `invoke` receives the same value under BOTH `params` (Cordis) and
- *   `payload` (browser-bridge spelling) — see {@link GatewayInvokeRequest}.
- * - The event subscription passes a literal `/panel` endpoint and probes the
- *   five-argument `wireStream.open` form, accepting the iterable directly or
- *   a promise of it.
- * - A panel answer routes through a single `session/respond` invoke; if rc
- *   names it differently the `not-found` degrade is logged once.
+ *   const endpoint = endpointOf(request.namespace, request.method)   // L567
+ *   assertPeerLive(request.peer, endpoint)                           // L568
+ *     -> peer.signal.aborted                                         // L962
+ *   ... request.args ...                                             // L570
+ *
+ * The first released adapter called `invoke()` with a FLAT
+ * `{method, params, payload, signal}` request and no `peer`, so the very
+ * first gateway dispatch died with
+ * `Cannot read properties of undefined (reading 'signal')`. 227 unit tests
+ * passed because their fakes accepted the flat shape. This file now encodes
+ * the real contract, ported from dsh-browser's `remote-host-api.ts`:
+ *
+ *   - ONE Peer per adapter, created via
+ *     `connection.createPeer({principal:{kind:'owner'}, interactions:'answer'})`
+ *     and passed on EVERY invoke and EVERY wire-stream open. The Peer is owned
+ *     by the Context that read `connection`, so plugin unload (HMR) disposes
+ *     it; the adapter never closes it by hand.
+ *   - Panel methods map to `{namespace, method, args}` (see {@link invokeTarget});
+ *     `args` must contain EXACTLY the Remote's wire parameter names, because
+ *     `assertExactArguments()` rejects extras and omissions (L1248-1274).
+ *   - Server-push opens the gateway-owned `$events` stream with payload
+ *     `{args:{}}` (an empty args object is mandatory, L343-352) and answers
+ *     waterfalls through `connection.createSharedFetchHandler('/api')` via the
+ *     `$events/result` HTTP RPC (`$events/result` is a Gateway-owned endpoint,
+ *     not a Typert Remote, so it cannot go through `gateway.invoke`).
+ *
+ * No gateway interaction may throw into the BridgeServer: a rejected `call()`
+ * would be answered with a protocol error and close the panel's socket, and a
+ * rejected `events()` iteration would kill the server-push pump. Both paths
+ * normalize failures into values. `respond()` rejects only on transport
+ * failure; the BridgeServer correlates that into a `respond.result` error so
+ * the panel keeps its card and can retry.
  *
  * @module
  */
 
-import { PANEL_RPC_METHODS, isPanelRpcMethod } from './protocol.ts'
+import { isPanelRpcMethod } from './protocol.ts'
 import type { RespondResult } from './protocol.ts'
 
 /** One panel-originated RPC call the BridgeServer forwards to the host. */
 export interface HostRpcCall {
-  /** Correlation id minted by the panel; the BridgeServer echoes it. */
+  /** Correlation id minted by the panel; echoed on every reply. */
   readonly rpcId: string
   /** Gateway method name; must be in the panel whitelist. */
   readonly method: string
@@ -50,7 +68,7 @@ export interface HostRpcCall {
 
 /** One host failure: stable machine code, human text, structured detail. */
 export interface HostRpcFailure {
-  /** Machine-readable kind (`not-found`, `internal`, or a host code). */
+  /** Machine-readable kind (`not-found`, `gateway/internal`, or a host code). */
   readonly code: string
   /** Human text shown to the panel. */
   readonly message: string
@@ -63,66 +81,74 @@ export type HostRpcResult<T = unknown> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: HostRpcFailure }
 
-/** A server-push frame the panel must display or answer (approval card, delta). */
+/** One server-push frame the panel must display or answer. */
 export interface HostEventFrame {
-  /** Id the panel echoes in its `respond` frame. */
+  /** Id the panel echoes on its `respond` frame. */
   readonly rpcId: string
-  /** Event kind, mirroring the RPC vocabulary (`session.prompt`, ...). */
+  /** Event kind (`session/event`, `question/requested`, ...). */
   readonly method: string
   /** Event body; any JSON value. */
   readonly payload: unknown
 }
 
-/**
- * Request handed to `typertGateway.invoke`.
- *
- * The payload is repeated under both `params` (Cordis `Service.invoke`
- * spelling) and `payload` (browser-bridge spelling). rc.1's
- * `InvokeRemoteRequest` type is not imported here and its exact field name
- * has differed between surfaces, so sending both is harmless insurance: a
- * host that reads only one ignores the other.
- */
+/** Request handed to `typertGateway.invoke`. */
 export interface GatewayInvokeRequest {
-  /** Gateway method name. */
+  /** Remote namespace (`session`, ...). */
+  readonly namespace: string
+  /** Remote method (`list`, `prompt`, ...). */
   readonly method: string
-  /** Method arguments (Cordis spelling). */
-  readonly params?: unknown
-  /** Method arguments (browser-bridge spelling). */
-  readonly payload?: unknown
-  /** Caller's abort signal. */
+  /** Named wire arguments; EXACTLY the Remote's declared parameters. */
+  readonly args: Readonly<Record<string, unknown>>
+  /** Caller identity every dispatch names explicitly since dsh 0.2.1. */
+  readonly peer: HostPeerLike
+  /** Cancellation for this invocation. */
   readonly signal?: AbortSignal
+}
+
+/**
+ * Structural subset of dsh 0.2.2-rc.2's PeerScope: the caller identity a
+ * Remote call speaks for. `signal` aborts when the Peer is disposed; streams
+ * that speak for it end with it.
+ */
+export interface HostPeerLike {
+  /** Aborted when this Peer is disposed. */
+  readonly signal: AbortSignal
+  /** Principal the Peer speaks for; `kind:'owner'` is required for panel RPC. */
+  readonly principal: { readonly kind: string }
+  /** Interaction mode; `$events` requires `'answer'`. */
+  readonly interactions: string
+  /** Optional explicit teardown (Context ownership normally handles this). */
+  readonly dispose?: () => Promise<void>
+}
+
+/** Arguments passed to `connection.createPeer`. */
+export interface HostPeerOptions {
+  /** Owner principal: the bridge authenticates the extension with its own token, then speaks for the local operator. */
+  readonly principal: { readonly kind: 'owner' }
+  /** The bridge answers forwarded question waterfalls. */
+  readonly interactions: 'answer' | 'none'
 }
 
 /** Structural subset of `typertGateway` the adapter uses. */
 export interface HostGateway {
   /**
-   * Invoke one remote method.
-   * @param request - method plus arguments.
-   * @returns the host's answer, in any shape; the adapter normalizes it.
+   * Invoke one live Remote method.
+   * @param request - namespace, method, named args, Peer, and cancellation.
+   * @returns the raw business result (in-process invoke is NOT envelope-wrapped).
    */
   invoke(request: GatewayInvokeRequest): Promise<unknown>
-  /**
-   * Optional raw stream handle; present on rc.1 but unused by the panel
-   * adapter (server-push uses {@link HostWireStream}).
-   */
-  stream?(request: GatewayInvokeRequest): Promise<AsyncIterable<unknown>>
   /** Wire-level subscription used for server-push event frames. */
   readonly wireStream?: HostWireStream
 }
 
-/**
- * Structural subset of `gateway.wireStream`.
- *
- * `open` returns the iterable directly in the verified rc.1 surface; a
- * promise of it is also accepted because intermediate builds wrapped it.
- */
+/** Structural subset of `gateway.wireStream`. */
 export interface HostWireStream {
   /**
-   * Subscribe to host events.
-   * @param endpoint - subscription endpoint (the adapter uses `'/panel'`).
-   * @param payload - subscription body (advertised method names).
-   * @param uplink - optional uplink stream; the adapter passes `undefined`.
-   * @param peer - peer scope created by `connection.createPeer`.
+   * Subscribe to host events or open a Remote stream.
+   * @param endpoint - `'$events'` for the gateway-owned waterfall stream, else `'namespace/method'`.
+   * @param payload - `{args:{}}` for `$events`, `{args:{...}}` for a Remote stream.
+   * @param uplink - Client→Host uplink; never read here, but must be iterable.
+   * @param peer - The Peer this subscription speaks for.
    * @param signal - aborted to tear the subscription down.
    * @returns the event source, or a promise of it.
    */
@@ -134,45 +160,46 @@ export interface HostWireStream {
     signal: AbortSignal,
   ): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
   /**
-   * Ask the gateway to describe a stream failure as a wire value.
+   * Ask the gateway to describe a failure as a wire value
+   * (`{code, message, details}` via `rpcError`).
    * @param error - failure to classify.
-   * @returns the gateway's representation; unused but part of the surface.
+   * @returns the gateway's representation.
    */
   failure(error: unknown): unknown
 }
 
-/** Arguments passed to `connection.createPeer`. */
-export interface HostPeerOptions {
-  /** Caller identity; a duck-typed placeholder on rc.1. */
-  readonly principal: unknown
-  /** Whether the peer may answer host interaction requests. */
-  readonly interactions: 'answer' | 'none'
+/** Fetch handler for the shared `/api` channel, used to answer `$events` waterfalls. */
+export interface HostFetchHandler {
+  /**
+   * Deliver one `$events/result` answer.
+   * @param request - the HTTP request carrying the answer envelope.
+   * @param peer - the Peer that owns the event subscription.
+   * @returns the host's response.
+   */
+  fetch(request: Request, peer: HostPeerLike): Promise<Response>
 }
 
-/** Structural subset of the `connection` service. */
+/** Structural subset of dsh 0.2.2-rc.2's Host Connection service. */
 export interface HostConnection {
   /**
-   * Create the peer scope handed to `wireStream.open`.
-   *
-   * Optional because a host composition may expose `connection` without a
-   * factory; the adapter then yields an empty event stream.
-   * @param options - principal and interaction mode.
-   * @returns the peer (opaque; cleanup probes `close`/`dispose`).
+   * Create one in-process Peer owned by the Context that read this service.
+   * @param options - owner principal and interaction mode.
+   * @returns the Peer; disposal is Context-owned (plugin unload disposes it).
    */
-  readonly createPeer?: (options: HostPeerOptions) => unknown
+  readonly createPeer?: (options: HostPeerOptions) => HostPeerLike
+  /**
+   * Compose the shared-channel Fetch handler used to answer `$events` waterfalls.
+   * @param channel - the shared channel mounted by Connection (`'/api'`).
+   * @returns a Fetch handler that routes by pathname.
+   */
+  readonly createSharedFetchHandler?: (channel: '/api') => HostFetchHandler
 }
 
 /** Minimal logger surface; quieter than the Cordis logger on purpose. */
 export interface HostLogger {
-  /**
-   * Log a recoverable failure (peer/subscribe/respond errors).
-   * @param message - one-line description.
-   */
+  /** Log a recoverable failure. */
   warn(message: string): void
-  /**
-   * Optional informational line (e.g. event stream unavailable).
-   * @param message - one-line description.
-   */
+  /** Optional informational line (e.g. event stream unavailable). */
   info?(message: string): void
 }
 
@@ -180,17 +207,10 @@ export interface HostLogger {
 export interface HostApiOptions {
   /** The host gateway; may be structurally incomplete on reduced hosts. */
   readonly gateway: HostGateway
-  /** Connection service used to create the event peer; may be absent. */
+  /** Connection service used to create the panel Peer and answer waterfalls. */
   readonly connection?: HostConnection
   /** Optional logger; without one the adapter stays silent. */
   readonly logger?: HostLogger
-  /**
-   * Optional pre-built principal. When absent (or `null`) a minimal
-   * {@link createLoopbackPrincipal} placeholder is used; because rc.1's
-   * `Principal` type is unknown this is a duck-typed best effort and the
-   * `createPeer` call is wrapped so a wrong shape degrades gracefully.
-   */
-  readonly principal?: unknown
 }
 
 /** The BridgeServer's handle on the host for panel RPCs. */
@@ -199,8 +219,8 @@ export interface HostApi {
    * Run one whitelisted panel RPC against the host.
    *
    * Never rejects: unknown methods become `not-found`, gateway throws become
-   * `internal` (or their own code), and a malformed host degrades the same
-   * way.
+   * their own code (or `gateway/internal`), and a malformed host degrades the
+   * same way.
    * @param call - method, payload, correlation id, and abort signal.
    * @returns the normalized outcome.
    */
@@ -208,50 +228,55 @@ export interface HostApi {
   /**
    * Server-push event stream for the panel.
    *
-   * Empty when the host has no `wireStream` or `connection.createPeer`.
-   * Terminates on abort even if the gateway source never yields, and always
-   * disposes the peer it created.
+   * Empty when the host has no Peer or no `gateway.wireStream`.
+   * Terminates on abort even if a gateway source never yields, and disposes
+   * every follower it opened.
    * @param signal - aborted to stop the pump.
    * @returns normalized host event frames.
    */
   events(signal: AbortSignal): AsyncIterable<HostEventFrame>
   /**
-   * Deliver the panel's answer to a host `event` frame.
+   * Deliver the panel's answer to a host event (an approval card, a question).
    *
-   * Never rejects: any gateway failure becomes `{ accepted: false }` so the
-   * panel never observes a crash while acknowledging an approval card.
+   * Returns `{accepted:false, reason:'not-pending'}` when no event awaits an
+   * answer. Rejects only on transport failure so the BridgeServer can correlate
+   * the failure into a `respond.result` error and the panel keeps its card.
    * @param rpcId - id of the event being answered.
    * @param result - the panel's answer.
    * @param signal - aborted if the connection drops mid-delivery.
-   * @returns the gateway's answer, or a fallback object.
+   * @returns the delivery receipt.
    */
   respond(rpcId: string, result: RespondResult, signal: AbortSignal): Promise<unknown>
 }
 
 /**
- * Gateway method used to route a panel event answer back to the host.
+ * Empty Client→Host uplink for in-process Host wireStream.open calls.
  *
- * The exact name is rc-dependent (`session/respond` in the verified surface);
- * a `not-found` from any other spelling degrades to `{ accepted: false }`
- * rather than propagating.
+ * Gateway-owned endpoints (`$events`) discard it immediately but still call
+ * `source[Symbol.asyncIterator]()` on it, so it must be a real iterable;
+ * Remote streams likewise receive a valid (empty) uplink.
  */
-const RESPOND_METHOD = 'session/respond'
+const EMPTY_WIRE_UPLINK: AsyncIterable<unknown> = {
+  async *[Symbol.asyncIterator]() {
+    // no uplink items
+  },
+}
 
-/**
- * Number of consecutive malformed stream items before a single warning.
- *
- * The streak counter resets on every valid frame, so a hostile or chatty
- * source cannot flood the log: one warning per streak of bad items.
- */
-const INVALID_EVENT_WARN_THRESHOLD = 101
+/** Empty event stream used when the host cannot serve server-push at all. */
+const EMPTY_EVENT_STREAM: AsyncIterable<HostEventFrame> = {
+  async *[Symbol.asyncIterator]() {
+    // no frames
+  },
+}
 
 /** Sentinel: an iterator step was abandoned because its signal aborted. */
 const ABORTED = Symbol('host-api.aborted')
 
 /**
- * Type guard for the adapter's duck-typing unit: a non-null, non-array
- * object record. Arrays are excluded so `Array.isArray` checks downstream
- * are never needed.
+ * Type guard: is this a non-null, non-array object record?
+ *
+ * Arrays are excluded so downstream `Array.isArray` checks are never needed
+ * and object spreads stay well-defined.
  * @param value - candidate value.
  * @returns true for plain object records.
  */
@@ -265,7 +290,7 @@ export function isRecordLike(value: unknown): value is Record<string, unknown> {
  * Only a non-null, non-array object counts; a missing, `null`, array, or
  * primitive `details` field yields `{}` so {@link HostRpcFailure.details} is
  * always a usable object.
- * @param error - thrown value (record or otherwise).
+ * @param error - caught value.
  * @returns the details object, or `{}`.
  */
 export function extractDetails(error: unknown): object {
@@ -275,210 +300,82 @@ export function extractDetails(error: unknown): object {
 }
 
 /**
- * Build the duck-typed principal placeholder used for the event peer.
+ * The principal every panel Peer speaks for.
  *
- * rc.1's `Principal` type is unknown, so this is a plausible local shape
- * (`type`/`authority`/`kind`/`isLoopback`) rather than a typed value. The
- * `connection.createPeer` call that consumes it is wrapped in try/catch, so
- * a stricter host rejects the shape once and the adapter logs a warning and
- * yields an empty stream instead of crashing.
- * @returns a fresh loopback principal placeholder.
+ * The bridge authenticates the extension with its OWN bearer token, then
+ * speaks for the local operator who owns this Host — the same contract
+ * dsh-browser's bridge uses. `kind:'owner'` is mandatory: the gateway skips
+ * `remoteAccess.decide` for owners, `$events` only delivers waterfalls to
+ * owner Peers, and `createSharedFetchHandler` refuses non-owners with 403.
+ * @returns a fresh owner principal object.
  */
-export function createLoopbackPrincipal(): {
-  readonly type: 'loopback'
-  readonly authority: '127.0.0.1'
-  readonly kind: 'local'
-  readonly isLoopback: true
-} {
-  return { type: 'loopback', authority: '127.0.0.1', kind: 'local', isLoopback: true }
+export function createOwnerPrincipal(): { readonly kind: 'owner' } {
+  return { kind: 'owner' }
+}
+
+/** Text of an unexpected throw: `Error.message` when present, else `String(error)`. */
+function unexpectedMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** True when a value carries string `code` and `message` (an RPC-shaped error). */
+function isRpcErrorLike(value: unknown): value is { code: string; message: string } {
+  return isRecordLike(value)
+    && typeof value.code === 'string'
+    && typeof value.message === 'string'
 }
 
 /**
- * Normalize one gateway stream item into a panel event frame.
+ * Normalize a thrown value into a {@link HostRpcFailure} without the gateway.
  *
- * rc.1 may deliver the frame directly or wrapped in a `{ frame }` or
- * `{ event }` envelope; `frame` is preferred over `event`. Anything else —
- * primitives, arrays, partial frames missing the `payload` key — returns
- * `undefined` so the BridgeServer never forwards a malformed `event` frame.
- * @param item - raw item from the gateway stream.
- * @returns the normalized frame, or `undefined` when the item is unusable.
+ * An RPC-shaped throw keeps its code/message/details; everything else becomes
+ * `internal` with the error's text.
+ * @param error - caught value.
+ * @returns the normalized failure.
  */
-export function normalizeEvent(item: unknown): HostEventFrame | undefined {
-  if (!isRecordLike(item)) return undefined
-  const direct = asEventFrame(item)
-  if (direct !== undefined) return direct
-  return asEventFrame(item.frame) ?? asEventFrame(item.event)
-}
-
-/**
- * Race an async iterable's iteration against an abort signal.
- *
- * Every pending `next()` is raced against the signal, so a source parked in
- * a `next()` that never settles still lets the consumer stop. When the race
- * aborts, the pending step is abandoned and the source iterator is asked to
- * wind down without waiting (a `return()` queued behind a stalled `next()`
- * would otherwise hang teardown).
- * @param iterable - source to read.
- * @param signal - abort signal.
- * @returns an iterable with the same values and abort racing.
- */
-export async function* withAbort<T>(iterable: AsyncIterable<T>, signal: AbortSignal): AsyncGenerator<T> {
-  const iterator = iterable[Symbol.asyncIterator]()
-  try {
-    while (!signal.aborted) {
-      const step = await raceAbort(iterator.next(), signal)
-      if (step === ABORTED) break
-      if (step.done === true) break
-      yield step.value
-    }
-  } finally {
-    disposeIterator(iterator)
+function failureFromThrown(error: unknown): HostRpcFailure {
+  if (isRpcErrorLike(error)) {
+    return { code: error.code, message: error.message, details: extractDetails(error) }
   }
+  return { code: 'internal', message: unexpectedMessage(error), details: {} }
 }
 
 /**
- * Build the host adapter the BridgeServer drives panel RPCs with.
+ * Classify one failure the way the gateway does.
  *
- * Options are read once at construction, so later mutation of the options
- * object cannot change an in-flight event pump. The returned object is a
- * plain structural `HostApi`; no gateway package is required to call it.
- * @param options - gateway, optional connection/logger/principal.
- * @returns the bound adapter.
+ * Prefers `gateway.wireStream.failure(error)` (the canonical `rpcError`
+ * normalizer: RemoteError keeps its code, everything else becomes
+ * `gateway/internal`) and falls back to a local normalization when the host
+ * exposes no wire seam. A throwing classifier never escapes.
+ * @param gateway - the host gateway.
+ * @param error - caught value.
+ * @returns the normalized failure.
  */
-export function createHostApi(options: HostApiOptions): HostApi {
-  const gateway = options.gateway
-  const connection = options.connection
-  const logger = options.logger
-  const principal = options.principal ?? createLoopbackPrincipal()
-
-  /** The panel event pump; work is deferred until the caller iterates. */
-  async function* eventFrames(signal: AbortSignal) {
-    const wireStream = readWireStream(gateway)
-    const createPeer = readCreatePeer(connection)
-    if (wireStream === undefined || createPeer === undefined) {
-      logger?.info?.('dsh-zotero: panel event stream unavailable (host has no wireStream/connection)')
-      return
-    }
-
-    let peer: unknown
+function normalizeFailure(gateway: HostGateway, error: unknown): HostRpcFailure {
+  const wire = readWireStream(gateway)
+  if (wire !== undefined && typeof wire.failure === 'function') {
     try {
-      peer = createPeer({ principal, interactions: 'answer' })
-    } catch (error) {
-      logger?.warn(`dsh-zotero: could not create panel event peer: ${unexpectedMessage(error)}`)
-      return
-    }
-
-    try {
-      // A pre-aborted signal must not open a subscription, but the peer was
-      // already created, so the finally below still closes it.
-      if (signal.aborted) return
-      let source: AsyncIterable<unknown>
-      try {
-        // rc.1's open() signature is verified as
-        // (endpoint, payload, uplink, peer, signal); the literal endpoint and
-        // advertised method list let the host scope the subscription.
-        source = await wireStream.open('/panel', { methods: PANEL_RPC_METHODS }, undefined, peer, signal)
-      } catch (error) {
-        logger?.warn(`dsh-zotero: could not subscribe to panel events: ${unexpectedMessage(error)}`)
-        return
-      }
-
-      const iterator = withAbort(source, signal)[Symbol.asyncIterator]()
-      let invalidStreak = 0
-      try {
-        while (true) {
-          // Only the source's next() is caught here: an error thrown by the
-          // consumer at `yield` must propagate so the BridgeServer learns its
-          // send failed, while still running both cleanup layers.
-          let step: IteratorResult<unknown>
-          try {
-            step = await iterator.next()
-          } catch (error) {
-            logger?.warn(`dsh-zotero: panel event stream failed: ${reasonOf(error)}`)
-            break
-          }
-          if (step.done === true) break
-          const frame = normalizeEvent(step.value)
-          if (frame === undefined) {
-            invalidStreak += 1
-            if (invalidStreak === INVALID_EVENT_WARN_THRESHOLD) {
-              logger?.warn(`dsh-zotero: skipping ${String(invalidStreak)} malformed panel event frames`)
-            }
-            continue
-          }
-          invalidStreak = 0
-          yield frame
+      const normalized = wire.failure(error)
+      if (isRecordLike(normalized)
+        && typeof normalized.code === 'string'
+        && typeof normalized.message === 'string') {
+        return {
+          code: normalized.code,
+          message: normalized.message,
+          details: extractDetails(normalized),
         }
-      } finally {
-        disposeIterator(iterator)
       }
-    } finally {
-      await closePeer(peer, logger)
+    } catch {
+      // fall through to the local normalizer
     }
   }
-
-  const api: HostApi = {
-    async call(call: HostRpcCall): Promise<HostRpcResult> {
-      try {
-        if (!isPanelRpcMethod(call.method)) {
-          // Never touch the gateway for a method outside the panel whitelist.
-          return {
-            ok: false,
-            error: {
-              code: 'not-found',
-              message: `${call.method} is unavailable`,
-              details: { method: call.method },
-            },
-          }
-        }
-        const result = await gateway.invoke({
-          method: call.method,
-          // rc.1's InvokeRemoteRequest has appeared as both `params` (Cordis
-          // service spelling) and `payload` (browser-bridge spelling); the
-          // same value under both keys works against either and is ignored
-          // where a host reads only one.
-          params: call.payload,
-          payload: call.payload,
-          signal: call.signal,
-        })
-        return normalizeResult(result)
-      } catch (error) {
-        // The BridgeServer answers `rpc` frames from this value; a rejection
-        // escaping here would surface as a protocol error and close the
-        // panel's socket, so every throw normalizes to a failure value.
-        return failureFromThrown(error)
-      }
-    },
-    events: eventFrames,
-    async respond(rpcId: string, result: RespondResult, signal: AbortSignal): Promise<unknown> {
-      const body = { rpcId, result }
-      try {
-        // The exact respond method name may differ by rc; one invoke attempt
-        // keeps the path simple. A missing method degrades to an explicit
-        // `unavailable` reason so the panel can show the answer as lost.
-        return await gateway.invoke({
-          method: RESPOND_METHOD,
-          params: body,
-          payload: body,
-          signal,
-        })
-      } catch (error) {
-        logger?.warn(`dsh-zotero: panel respond failed: ${reasonOf(error)}`)
-        if (isRecordLike(error) && error.code === 'not-found') {
-          return { accepted: false, reason: 'unavailable' }
-        }
-        // No throw ever reaches the panel: it gets a structured decline.
-        return { accepted: false, reason: reasonOf(error) }
-      }
-    },
-  }
-  return api
+  return failureFromThrown(error)
 }
 
 /** Read `gateway.wireStream` without letting a broken host composition throw. */
 function readWireStream(gateway: HostGateway): HostWireStream | undefined {
   try {
-    return gateway.wireStream
+    return gateway?.wireStream
   } catch {
     return undefined
   }
@@ -493,130 +390,144 @@ function readCreatePeer(connection: HostConnection | undefined): HostConnection[
   }
 }
 
-/** True when a value carries string `code` and `message` (an RPC-shaped error). */
-function isRpcErrorLike(value: unknown): value is { code: string; message: string } {
-  return isRecordLike(value) && typeof value.code === 'string' && typeof value.message === 'string'
-}
-
-/** Text of an unexpected throw: `Error.message` when present, else `String(error)`. */
-function unexpectedMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * User-facing reason for a `respond()` failure.
- *
- * Prefers an explicit `message` field (hosts throw plain RPC objects often),
- * then falls back to {@link unexpectedMessage}.
- * @param error - thrown value.
- * @returns one line of reason text.
- */
-function reasonOf(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (isRecordLike(error) && typeof error.message === 'string' && error.message !== '') return error.message
-  return unexpectedMessage(error)
-}
-
-/**
- * Normalize a gateway answer into a {@link HostRpcResult}.
- *
- * An object with a boolean `ok` is already in host shape and passes through
- * (a failure error missing `details` is defaulted to `{}`); any other value
- * is a raw success value.
- * @param result - raw gateway answer.
- * @returns the normalized outcome.
- */
-function normalizeResult(result: unknown): HostRpcResult {
-  if (isRecordLike(result) && typeof result.ok === 'boolean') {
-    if (result.ok === true) return { ok: true, value: result.value }
-    const error = result.error
-    if (isRpcErrorLike(error)) {
-      return {
-        ok: false,
-        error: {
-          code: error.code,
-          message: error.message,
-          details: extractDetails(error),
-        },
-      }
-    }
-    // The gateway promised a failure but shipped no usable error: keep the
-    // result in shape instead of letting a malformed error object escape.
-    return {
-      ok: false,
-      error: { code: 'internal', message: 'gateway returned an invalid error', details: {} },
-    }
-  }
-  return { ok: true, value: result }
-}
-
-/**
- * Convert a thrown gateway value into a {@link HostRpcResult}.
- *
- * An RPC-shaped throw keeps its code/message/details; everything else
- * becomes an `internal` failure with the error's text.
- * @param error - thrown value.
- * @returns the normalized failure.
- */
-function failureFromThrown(error: unknown): HostRpcResult {
-  if (isRpcErrorLike(error)) {
-    return {
-      ok: false,
-      error: {
-        code: error.code,
-        message: error.message,
-        details: extractDetails(error),
-      },
-    }
-  }
-  return {
-    ok: false,
-    error: { code: 'internal', message: unexpectedMessage(error), details: {} },
-  }
-}
-
-/** Narrow a record to the host event shape; the `payload` key must exist. */
-function asEventFrame(value: unknown): HostEventFrame | undefined {
-  if (!isRecordLike(value)) return undefined
-  const rpcId = value.rpcId
-  const method = value.method
-  if (typeof rpcId !== 'string' || typeof method !== 'string') return undefined
-  // The payload VALUE may be anything; only the key's presence matters.
-  return 'payload' in value ? { rpcId, method, payload: value.payload } : undefined
-}
-
-/** The optional `return()` used for iterator cleanup. */
-type IteratorCleanup = (value?: unknown) => Promise<IteratorResult<unknown>>
-
-/**
- * Ask an async iterator to wind down without waiting for it.
- *
- * A source blocked inside `next()` queues `return()` behind that pending
- * call, so awaiting it would hang teardown (and the peer close that
- * follows). The returned promise is therefore observed only to swallow a
- * late rejection.
- * @param iterator - iterator to dispose.
- */
-function disposeIterator(iterator: AsyncIterator<unknown>): void {
-  const cleanup = iterator.return as IteratorCleanup | undefined
-  if (cleanup === undefined) return
-  let pending: unknown
+/** Read `connection.createSharedFetchHandler` without letting a broken host composition throw. */
+function readCreateSharedFetchHandler(
+  connection: HostConnection | undefined,
+): HostConnection['createSharedFetchHandler'] {
   try {
-    pending = Reflect.apply(cleanup, iterator, [])
+    return connection?.createSharedFetchHandler
   } catch {
-    // A synchronous throw from return() is already a best-effort failure.
-    return
+    return undefined
   }
-  void Promise.resolve(pending).catch(() => undefined)
+}
+
+/**
+ * Create the single Peer every panel call and stream speaks for.
+ *
+ * Wrapped so a host whose `createPeer` is absent or throws degrades instead of
+ * taking the plugin down with it (the tool-dispatch path must survive).
+ * @param connection - host Connection service, if any.
+ * @param logger - optional logger for the degrade warning.
+ * @returns the Peer, or `undefined` when the host cannot provide one.
+ */
+function createPanelPeer(
+  connection: HostConnection | undefined,
+  logger: HostLogger | undefined,
+): HostPeerLike | undefined {
+  const createPeer = readCreatePeer(connection)
+  if (typeof createPeer !== 'function') return undefined
+  let created: HostPeerLike
+  try {
+    created = createPeer({ principal: createOwnerPrincipal(), interactions: 'answer' })
+  } catch (error) {
+    logger?.warn(`dsh-zotero: could not create panel Peer: ${unexpectedMessage(error)}`)
+    return undefined
+  }
+  // The Gateway reads `peer.signal.aborted` on every dispatch
+  // (`assertPeerLive`, L961-964) and EventGeneration joins `peer.signal` into
+  // every stream signal via `AbortSignal.any`. A factory that returns
+  // anything without a real AbortSignal (null, a plain stub, a legacy
+  // `{close}` handle) can serve neither path — and would otherwise make
+  // `AbortSignal.any` throw a synchronous TypeError out of `events()`,
+  // retiring the BridgeServer's pump instead of degrading to an empty
+  // stream. Treat it exactly like a missing Peer.
+  if (!isRecordLike(created) || !(created.signal instanceof AbortSignal)) {
+    logger?.warn('dsh-zotero: connection.createPeer returned a malformed Peer; panel session RPC disabled')
+    return undefined
+  }
+  return created
+}
+
+/**
+ * Create the shared `/api` Fetch handler used to answer `$events` waterfalls.
+ *
+ * Optional by design: unary Remote invokes still work without it; only
+ * waterfall answers (and therefore approval cards) degrade.
+ * @param connection - host Connection service, if any.
+ * @param logger - optional logger for the degrade warning.
+ * @returns the handler, or `undefined`.
+ */
+function createFetchHandler(
+  connection: HostConnection | undefined,
+  logger: HostLogger | undefined,
+): HostFetchHandler | undefined {
+  const create = readCreateSharedFetchHandler(connection)
+  if (typeof create !== 'function') return undefined
+  try {
+    return create('/api')
+  } catch (error) {
+    logger?.warn(`dsh-zotero: could not create the panel Fetch handler: ${unexpectedMessage(error)}`)
+    return undefined
+  }
+}
+
+/**
+ * Open one Host wire stream for the bridge's own Peer.
+ *
+ * The uplink is always a real (empty) iterable because gateway-owned endpoints
+ * call `source[Symbol.asyncIterator]()` on it during teardown.
+ * @param gateway - host gateway.
+ * @param peer - the Peer this subscription speaks for.
+ * @param endpoint - `'$events'` or `'namespace/method'`.
+ * @param payload - `{args:{}}` / `{args:{...}}`.
+ * @param signal - aborted to tear the subscription down.
+ * @returns the event source.
+ */
+function openWireStream(
+  gateway: HostGateway,
+  peer: HostPeerLike,
+  endpoint: string,
+  payload: unknown,
+  signal: AbortSignal,
+): Promise<AsyncIterable<unknown>> {
+  const wire = readWireStream(gateway)
+  if (wire === undefined) return Promise.reject(new Error('gateway.wireStream is unavailable'))
+  try {
+    return Promise.resolve(wire.open(endpoint, payload, EMPTY_WIRE_UPLINK, peer, signal))
+  } catch (error) {
+    return Promise.reject(error)
+  }
+}
+
+/**
+ * Race an async iterable's iteration against an abort signal.
+ *
+ * Every pending `next()` is raced against the signal, so a source parked in a
+ * `next()` that never settles still lets the consumer stop. When the race
+ * aborts, the pending step is abandoned and the source iterator is asked to
+ * wind down without waiting (a `return()` queued behind a stalled `next()`
+ * would otherwise hang teardown).
+ * @param iterable - source to read.
+ * @param signal - abort signal.
+ * @returns an iterable with the same values and abort racing.
+ */
+export async function* withAbort<T>(
+  iterable: AsyncIterable<T>,
+  signal: AbortSignal,
+): AsyncGenerator<T> {
+  const iterator = iterable[Symbol.asyncIterator]()
+  try {
+    while (!signal.aborted) {
+      const step = await raceAbort(iterator.next(), signal)
+      if (step === ABORTED) break
+      if (step.done === true) break
+      yield step.value
+    }
+  } finally {
+    disposeIterator(iterator)
+  }
 }
 
 /**
  * Race a promise against a signal abort.
  * @param pending - promise to observe.
  * @param signal - abort signal.
- * @returns the promise's value, or {@link ABORTED} when the signal fires first.
+ * @returns the promise's value, or {@link ABORTED}.
  */
-async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T | typeof ABORTED> {
+async function raceAbort<T>(
+  pending: Promise<T>,
+  signal: AbortSignal,
+): Promise<T | typeof ABORTED> {
   if (signal.aborted) return ABORTED
   let onAbort: (() => void) | undefined
   try {
@@ -634,48 +545,1109 @@ async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T
   }
 }
 
+/** The optional `return()` used for iterator cleanup. */
+type IteratorCleanup = (value?: unknown) => Promise<IteratorResult<unknown>>
+
 /**
- * Resolve `Symbol.asyncDispose` without requiring the ESNext.Disposable lib.
+ * Ask an async iterator to wind down without waiting for it.
  *
- * Native hosts expose it on `Symbol`; hosts with a polyfill register the
- * well-known symbol in the global registry. The result is only ever used to
- * probe a peer, so an unused registry symbol is harmless.
- * @returns the dispose symbol to probe.
+ * A source blocked inside `next()` queues `return()` behind that pending call,
+ * so awaiting it would hang teardown. The returned promise is therefore
+ * observed only to swallow a late rejection.
+ * @param iterator - iterator to dispose.
  */
-function asyncDisposeSymbol(): symbol {
-  const candidate = (Symbol as unknown as { asyncDispose?: symbol }).asyncDispose
-  return typeof candidate === 'symbol' ? candidate : Symbol.for('Symbol.asyncDispose')
+function disposeIterator(iterator: AsyncIterator<unknown>): void {
+  const cleanup = iterator.return as IteratorCleanup | undefined
+  if (cleanup === undefined) return
+  let pending: unknown
+  try {
+    pending = Reflect.apply(cleanup, iterator, [])
+  } catch {
+    // A synchronous throw from return() is already a best-effort failure.
+    return
+  }
+  void Promise.resolve(pending).catch(() => undefined)
 }
 
 /**
- * Close a peer through whichever hook its host exposes, safely.
+ * Await a promise but give up when a signal aborts.
  *
- * rc.1's `PeerScope` shape is not committed to a package type here, so the
- * adapter probes `close`, `[Symbol.asyncDispose]`, and `dispose` in that
- * order and stops at the first one that exists. A throwing hook is logged,
- * never propagated: teardown runs after the consumer is already gone.
- * @param peer - the peer handed to `wireStream.open`.
- * @param logger - optional logger for hook failures.
+ * The listener is always removed, so a long-lived signal cannot accumulate
+ * listeners across repeated history loads.
+ * @param pending - promise that may outlive the caller's interest.
+ * @param signal - abort signal.
+ * @returns the promise's value, or a rejection with the abort reason.
  */
-async function closePeer(peer: unknown, logger: HostLogger | undefined): Promise<void> {
-  if (!isRecordLike(peer)) return
-  const hooks: Array<{ readonly name: string; readonly fn: unknown }> = [
-    { name: 'close', fn: peer.close },
-    { name: 'Symbol.asyncDispose', fn: Reflect.get(peer, asyncDisposeSymbol()) },
-    { name: 'dispose', fn: peer.dispose },
-  ]
-  for (const hook of hooks) {
-    // Copy to a local so the `typeof === 'function'` narrowing is airtight
-    // before the value is handed to Reflect.apply.
-    const fn = hook.fn
-    if (typeof fn !== 'function') continue
-    try {
-      await Reflect.apply(fn, peer, [])
-    } catch (error) {
-      logger?.warn(`dsh-zotero: peer ${hook.name} failed: ${unexpectedMessage(error)}`)
-    }
-    // Only one hook runs: a peer exposing both close and asyncDispose must
-    // not be torn down twice.
-    return
+async function withSignal<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted()
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          reject(signal.reason ?? new Error('panel call aborted'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
   }
+}
+
+/** One panel method mapped to a gateway Remote invocation. */
+interface InvokeTarget {
+  readonly namespace: string
+  readonly method: string
+  readonly args: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Map one panel method to its gateway Remote invocation.
+ *
+ * The mapping is ported from dsh-browser's `invokeTarget` (rc.1) and each
+ * `args` object contains EXACTLY the Remote's declared wire parameters —
+ * `assertExactArguments()` rejects both extras and omissions.
+ *
+ * `session.history` is handled separately by {@link HostApi.call} because it
+ * is a snapshot read (`session/follow`), not a unary Remote. `context.share`
+ * is served locally by the BridgeServer and `web.advertisedUrl` has no Remote
+ * on this host, so both degrade to `not-found` if they ever reach here.
+ * @param call - the panel RPC call.
+ * @returns the invocation target, or a failure.
+ */
+function invokeTarget(call: HostRpcCall): InvokeTarget | { readonly error: HostRpcFailure } {
+  if (!isRecordLike(call.payload)) {
+    return { error: badRequestFailure(`${call.method} payload must be an object`) }
+  }
+  switch (call.method) {
+    case 'session.list':
+      // @Remote('list') list(_request: SessionListRequest, signal)
+      return { namespace: 'session', method: 'list', args: { _request: call.payload } }
+    case 'session.create':
+    case 'session.state':
+    case 'session.cancel': {
+      // @Remote('create'|'state'|'cancel') <method>(request: ..., signal?)
+      const parts = call.method.split('.')
+      const namespace = parts[0] as string
+      const method = parts[1] as string
+      return { namespace, method, args: { request: call.payload } }
+    }
+    case 'session.prompt':
+      // @Remote('prompt') prompt(request: SessionPromptRequest, signal)
+      // requestId is REQUIRED by SessionPromptRequest; the panel never sends it.
+      return {
+        namespace: 'session',
+        method: 'prompt',
+        args: { request: { requestId: call.rpcId, ...call.payload } },
+      }
+    default:
+      return {
+        error: {
+          code: 'not-found',
+          message: `zotero panel Host method ${JSON.stringify(call.method)} is unavailable`,
+          details: {},
+        },
+      }
+  }
+}
+
+/** Extract a non-empty `sessionId` from a payload, or `undefined`. */
+function sessionIdOf(payload: unknown): string | undefined {
+  if (!isRecordLike(payload)) return undefined
+  return typeof payload.sessionId === 'string' && payload.sessionId.length > 0
+    ? payload.sessionId
+    : undefined
+}
+
+/** A `bad-request` failure with an empty details object. */
+function badRequestFailure(message: string): HostRpcFailure {
+  return { code: 'bad-request', message, details: {} }
+}
+
+/** A `bad-request` result. */
+function badRequest(message: string): HostRpcResult {
+  return { ok: false, error: badRequestFailure(message) }
+}
+
+/** A `not-found` result used when the session channel is absent. */
+function notFound(message: string): HostRpcResult {
+  return { ok: false, error: { code: 'not-found', message, details: {} } }
+}
+
+/** A snapshot of one session's durable history, as `session/follow` yields it. */
+interface SessionSnapshot {
+  readonly cursor: number
+  readonly records: readonly unknown[]
+  readonly hasMore: boolean
+  readonly projections?: unknown
+  readonly assistantStream?: unknown
+  readonly snapshotId?: string
+}
+
+/** One live session follower: a `session/follow` subscription and its pumps. */
+interface SessionFollower {
+  readonly controller: AbortController
+  readonly maxMessages: number | undefined
+  opening?: Promise<SessionSnapshot>
+}
+
+/** One question waterfall awaiting the panel's answer. */
+interface PendingQuestion {
+  readonly sessionId: string
+  settled: boolean
+}
+
+/** Outcome the gateway's `$events/result` RPC accepts. */
+type RemoteEventOutcome =
+  | { readonly kind: 'next' }
+  | { readonly kind: 'result'; readonly value?: unknown }
+  | {
+      readonly kind: 'rejected'
+      readonly error: {
+        readonly name: string
+        readonly message: string
+        readonly code?: string
+        readonly details?: unknown
+      }
+    }
+
+/**
+ * Buffered, abortable queue of server-push frames.
+ *
+ * The BridgeServer consumes this from its own async pump; `fail()` surfaces a
+ * source error to that consumer, `end()` retires it cleanly, and `iterate()`
+ * always wakes on abort so teardown cannot stall behind a parked `next()`.
+ */
+class AsyncEventQueue {
+  private readonly frames: HostEventFrame[] = []
+  private wake: (() => void) | undefined
+  private failure: unknown
+  private closed = false
+
+  /** Enqueue one frame; ignored once the queue has failed or ended. */
+  push(frame: HostEventFrame): void {
+    if (this.closed || this.failure !== undefined) return
+    this.frames.push(frame)
+    this.wake?.()
+  }
+
+  /** Fail the stream; the next consumer iteration throws this value. */
+  fail(error: unknown): void {
+    if (this.closed || this.failure !== undefined) return
+    this.failure = error
+    this.wake?.()
+  }
+
+  /** End the stream cleanly. */
+  end(): void {
+    if (this.closed) return
+    this.closed = true
+    this.wake?.()
+  }
+
+  /**
+   * Drain queued frames until end, failure, or abort.
+   * @param signal - abort signal.
+   * @returns frames in arrival order.
+   */
+  async *iterate(signal: AbortSignal): AsyncGenerator<HostEventFrame> {
+    const onAbort = (): void => { this.wake?.() }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      while (true) {
+        while (this.frames.length > 0) {
+          // shift() is guarded by the length check; the cast keeps
+          // noUncheckedIndexedAccess satisfied at the yield site.
+          yield this.frames.shift() as HostEventFrame
+        }
+        if (this.failure !== undefined) throw this.failure
+        if (this.closed || signal.aborted) return
+        await new Promise<void>((resolve) => { this.wake = resolve })
+        this.wake = undefined
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
+/**
+ * Track session ids the extension drove through the bridge.
+ *
+ * Desktop-native sessions must keep the host userQuestions waterfall so the
+ * Desktop UI can render `ask_user_question` cards; only sessions this bridge
+ * created or prompted get their questions forwarded to the panel.
+ */
+class ExtensionSessionRegistry {
+  private readonly ids = new Set<string>()
+
+  /** Remember a session the extension successfully created or prompted. */
+  note(sessionId: string | undefined): void {
+    if (typeof sessionId === 'string' && sessionId.length > 0) this.ids.add(sessionId)
+  }
+
+  /** Whether the extension has touched this session over the bridge. */
+  has(sessionId: string | undefined): boolean {
+    return typeof sessionId === 'string' && this.ids.has(sessionId)
+  }
+}
+
+/**
+ * Translate one gateway `$events` value into a panel event, or answer it.
+ *
+ * The gateway's forwarded-event allowlist (`dsh-api-remotes`) declares
+ * `approval/request` and `user-questions/request` as waterfalls and the rest
+ * as `emit` notifications. Only `user-questions/request` for a session this
+ * extension owns becomes a `question/requested` card; every other waterfall is
+ * answered `{kind:'next'}` so the Desktop's own answerer keeps it, and `emit`
+ * frames are ignored (they are broadcast notifications, not questions).
+ *
+ * @param value - one raw frame from `$events`.
+ * @returns true when the frame was consumed as a question card.
+ */
+function isForwardedQuestion(value: unknown): value is {
+  readonly type: 'waterfall'
+  readonly event: 'user-questions/request'
+  readonly eventId: string
+  readonly agentId: string
+  readonly request: { readonly questions: unknown[] }
+} {
+  return isRecordLike(value)
+    && value.type === 'waterfall'
+    && value.event === 'user-questions/request'
+    && typeof value.eventId === 'string' && value.eventId.length > 0
+    && typeof value.agentId === 'string' && value.agentId.length > 0
+    && isRecordLike(value.request)
+    && Array.isArray(value.request.questions)
+}
+
+/**
+ * Server-push generation: one `$events` subscription plus one follower per
+ * session the panel is looking at.
+ *
+ * Ported from dsh-browser's `EventGeneration` (rc.1), trimmed to what the
+ * Zotero panel consumes: `session/follow` yields the history snapshot and then
+ * incremental `session/event` / `session/assistant-stream` frames, while
+ * `session/observeState` yields `session/state` frames. Live projection frames
+ * are not forwarded because the panel ignores `session/projection` in v1; the
+ * follow snapshot still carries its `projections` baseline.
+ */
+class EventGeneration {
+  private readonly lifetime = new AbortController()
+  private readonly signal: AbortSignal
+  private readonly queue = new AsyncEventQueue()
+  private readonly tasks = new Set<Promise<void>>()
+  private readonly pendingQuestions = new Map<string, PendingQuestion>()
+  private readonly followers = new Map<string, SessionFollower>()
+  private clientId: string | undefined
+  private disposed = false
+
+  constructor(
+    private readonly gateway: HostGateway,
+    private readonly peer: HostPeerLike,
+    private readonly fetchHandler: HostFetchHandler | undefined,
+    private readonly extensionSessions: ExtensionSessionRegistry,
+    private readonly logger: HostLogger | undefined,
+    outerSignal: AbortSignal,
+  ) {
+    this.signal = AbortSignal.any([outerSignal, this.lifetime.signal, this.peer.signal])
+  }
+
+  /** Launch the gateway event pump (idempotent). */
+  start(): void {
+    // Without a shared Fetch handler the adapter cannot answer waterfalls, so
+    // it must not subscribe to `$events` at all: opening the stream would
+    // deliver questions it can never settle, wedging the host waterfall.
+    // Session follow streams (history + streaming deltas) do not need it and
+    // stay available.
+    if (this.fetchHandler === undefined) {
+      this.logger?.info?.(
+        'dsh-zotero: panel question channel disabled (connection.createSharedFetchHandler missing)',
+      )
+      return
+    }
+    this.track(this.pumpRemoteEvents())
+  }
+
+  /** The frames this generation produces, drained until end or abort. */
+  events(): AsyncIterable<HostEventFrame> {
+    return this.queue.iterate(this.signal)
+  }
+
+  /**
+   * Open (or reopen) the follower for one session and return its snapshot.
+   *
+   * Reopening replaces any existing follower so a second history load for the
+   * same session cannot leave two pumps racing to update the panel.
+   * @param sessionId - session to follow.
+   * @param callSignal - aborted if the caller loses interest.
+   * @param maxMessages - optional history bound.
+   * @returns the snapshot.
+   */
+  async openSessionHistory(
+    sessionId: string,
+    callSignal: AbortSignal,
+    maxMessages?: number,
+  ): Promise<SessionSnapshot> {
+    callSignal.throwIfAborted()
+    const current = this.followers.get(sessionId)
+    if (current?.opening !== undefined) {
+      const snapshot = await withSignal(current.opening, callSignal)
+      if (current.maxMessages === maxMessages) return snapshot
+      return this.openSessionHistory(sessionId, callSignal, maxMessages)
+    }
+    const follower: SessionFollower = { controller: new AbortController(), maxMessages }
+    current?.controller.abort(new Error('panel Session follower replaced'))
+    this.followers.set(sessionId, follower)
+    const pending = this.openSessionFollow(sessionId, follower)
+    follower.opening = pending
+    const opened = (): void => {
+      if (follower.opening === pending) delete follower.opening
+    }
+    void pending.then(opened, opened)
+    return withSignal(pending, callSignal)
+  }
+
+  /**
+   * Ensure a follower exists for a session before prompting it, so the first
+   * user/assistant frames cannot race past the panel.
+   * @param sessionId - session about to be prompted.
+   * @param callSignal - aborted if the caller loses interest.
+   */
+  async ensureSessionFollow(sessionId: string, callSignal: AbortSignal): Promise<void> {
+    for (;;) {
+      callSignal.throwIfAborted()
+      this.signal.throwIfAborted()
+      const follower = this.followers.get(sessionId)
+      if (follower === undefined) {
+        await this.openSessionHistory(sessionId, callSignal)
+        continue
+      }
+      if (follower.opening !== undefined) await withSignal(follower.opening, callSignal)
+      if (this.followers.get(sessionId) === follower) {
+        follower.controller.signal.throwIfAborted()
+        return
+      }
+    }
+  }
+
+  /**
+   * Deliver the panel's answer for one question waterfall.
+   * @param rpcId - the waterfall's eventId (the panel echoes it).
+   * @param result - the panel's answer.
+   * @param signal - aborted if the connection drops mid-delivery.
+   * @returns the delivery receipt.
+   */
+  async respond(
+    rpcId: string,
+    result: RespondResult,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const pending = this.pendingQuestions.get(rpcId)
+    const clientId = this.clientId
+    if (pending === undefined || pending.settled || clientId === undefined) {
+      return { accepted: false, reason: 'not-pending' }
+    }
+    pending.settled = true
+    try {
+      await this.sendResult(clientId, rpcId, respondOutcome(result), AbortSignal.any([this.signal, signal]))
+      return { accepted: true }
+    } catch (error) {
+      // The answer did not reach the host: un-settle so a retry can re-send,
+      // then let the failure propagate for the server to correlate.
+      pending.settled = false
+      throw error
+    }
+  }
+
+  /** Retire the generation: stop every pump and end the frame stream. */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.lifetime.abort(new Error('panel event generation closed'))
+    this.queue.end()
+    await Promise.all([...this.tasks])
+  }
+
+  /**
+   * Open the gateway waterfall stream and pump its frames.
+   *
+   * `$events` is gateway-owned: its payload must be exactly `{args:{}}`, and
+   * the first frame proves readiness by carrying a `clientId`. Every later
+   * frame is either a question to forward, a waterfall to defer, or a
+   * cancellation of a question the panel already saw.
+   */
+  private async pumpRemoteEvents(): Promise<void> {
+    try {
+      const source = await openWireStream(this.gateway, this.peer, '$events', { args: {} }, this.signal)
+      let ready = false
+      for await (const value of withAbort(source, this.signal)) {
+        if (!ready) {
+          if (!isRemoteEventReady(value)) throw new TypeError('$events did not begin with ready')
+          this.clientId = value.clientId
+          ready = true
+          continue
+        }
+        await this.handleRemoteEvent(value)
+      }
+      if (!this.signal.aborted) throw new Error('$events ended unexpectedly')
+    } catch (error) {
+      if (!this.signal.aborted) this.queue.fail(error)
+    }
+  }
+
+  /**
+   * Handle one post-ready `$events` frame.
+   * @param value - raw frame.
+   */
+  private async handleRemoteEvent(value: unknown): Promise<void> {
+    if (!isRecordLike(value) || typeof value.type !== 'string') {
+      throw new TypeError('$events emitted an invalid frame')
+    }
+    if (value.type === 'emit') return
+    if (value.type === 'cancel' && typeof value.eventId === 'string') {
+      const pending = this.pendingQuestions.get(value.eventId)
+      if (pending === undefined) return
+      this.pendingQuestions.delete(value.eventId)
+      this.queue.push({
+        rpcId: randomId(),
+        method: 'question/resolved',
+        payload: {
+          type: 'question/resolved',
+          sessionId: pending.sessionId,
+          questionRpcId: value.eventId,
+        },
+      })
+      return
+    }
+    if (value.type !== 'waterfall'
+      || typeof value.event !== 'string'
+      || typeof value.eventId !== 'string'
+      || typeof value.agentId !== 'string'
+      || !isRecordLike(value.request)) {
+      throw new TypeError('$events emitted an invalid waterfall frame')
+    }
+    if (isForwardedQuestion(value) && this.extensionSessions.has(value.agentId)) {
+      this.pendingQuestions.set(value.eventId, { sessionId: value.agentId, settled: false })
+      this.queue.push({
+        rpcId: value.eventId,
+        method: 'question/requested',
+        payload: {
+          type: 'question/requested',
+          sessionId: value.agentId,
+          questions: value.request.questions,
+        },
+      })
+      return
+    }
+    // Any other waterfall (approval/request, a Desktop session's question, ...)
+    // is deferred: the host's next answerer — the Desktop UI or session policy
+    // — owns it. A user-questions waterfall for a Desktop-native session must
+    // also defer, so the Desktop's own waterfall keeps rendering its card
+    // instead of being stolen by the panel.
+    // handleRemoteEvent runs only after the ready frame, so the clientId is
+    // defined; still, never hand undefined into the wire payload.
+    const clientId = this.clientId
+    if (clientId === undefined) return
+    await this.sendResult(clientId, value.eventId, { kind: 'next' }, this.signal)
+  }
+
+  /**
+   * Open `session/follow` for one session, then its state observer, and pump
+   * both into the frame queue.
+   * @param sessionId - session to follow.
+   * @param follower - the follower being opened.
+   * @returns the opening snapshot.
+   */
+  private async openSessionFollow(
+    sessionId: string,
+    follower: SessionFollower,
+  ): Promise<SessionSnapshot> {
+    const { controller, maxMessages } = follower
+    const signal = AbortSignal.any([this.signal, controller.signal])
+    const iterators: AsyncIterator<unknown>[] = []
+    try {
+      // 先建立会话跟随，再读取基线；observeState 随后打开，保证状态帧
+      // 不会落在“快照已读、观察未开”的缝隙里。
+      const source = await openWireStream(
+        this.gateway,
+        this.peer,
+        'session/follow',
+        {
+          args: {
+            request: {
+              address: { kind: 'session', sessionId },
+              activate: false,
+              assistantStream: true,
+              ...(maxMessages === undefined ? {} : { maxMessages }),
+            },
+          },
+        },
+        signal,
+      )
+      const iterator = withAbort(source, signal)[Symbol.asyncIterator]()
+      iterators.push(iterator)
+      const first = await iterator.next()
+      if (first.done === true || !isSessionSnapshot(first.value)) {
+        throw new TypeError('session/follow did not begin with a snapshot')
+      }
+      signal.throwIfAborted()
+      const snapshotId = first.value.assistantStream === undefined ? undefined : randomId()
+      const snapshot: SessionSnapshot = {
+        cursor: first.value.cursor,
+        records: first.value.records,
+        hasMore: first.value.hasMore,
+        ...(first.value.projections === undefined ? {} : { projections: first.value.projections }),
+        ...(first.value.assistantStream === undefined ? {} : { assistantStream: first.value.assistantStream }),
+        ...(snapshotId === undefined ? {} : { snapshotId }),
+      }
+      if (first.value.assistantStream !== undefined && snapshotId !== undefined) {
+        // Publish the reconnect prefix before any suffix chunks. RPC responses
+        // and pushed events can otherwise race, dropping the beginning of an
+        // already-running attempt when the panel reopens its history.
+        this.queue.push({
+          rpcId: randomId(),
+          method: 'session/assistant-stream',
+          payload: {
+            sessionId,
+            snapshotId,
+            history: historyValue(snapshot),
+            frame: { type: 'snapshot', baseline: first.value.assistantStream },
+          },
+        })
+      }
+      const states = await openWireStream(
+        this.gateway,
+        this.peer,
+        'session/observeState',
+        { args: { request: { sessionId } } },
+        signal,
+      )
+      const stateIterator = withAbort(states, signal)[Symbol.asyncIterator]()
+      iterators.push(stateIterator)
+      signal.throwIfAborted()
+      this.track(this.pumpSessionObserver(sessionId, follower, stateIterator, signal, 'state'))
+      this.track(this.pumpSessionEvents(sessionId, follower, iterator, signal))
+      return snapshot
+    } catch (error) {
+      controller.abort(error instanceof Error ? error : new Error(String(error)))
+      await Promise.all(iterators.map((iterator) => iterator.return?.()))
+      if (this.followers.get(sessionId) === follower) this.followers.delete(sessionId)
+      throw error
+    }
+  }
+
+  /**
+   * Pump incremental `session/follow` frames into the panel vocabulary.
+   * @param sessionId - session being followed.
+   * @param follower - the follower that owns this pump.
+   * @param iterator - the follow iterator.
+   * @param signal - aborted on follower replacement or generation teardown.
+   */
+  private async pumpSessionEvents(
+    sessionId: string,
+    follower: SessionFollower,
+    iterator: AsyncIterator<unknown>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      while (!signal.aborted) {
+        const next = await iterator.next()
+        // Abort is advisory to an AsyncIterator: a buffered frame may still
+        // resolve after this follower was replaced. Never let that stale
+        // generation update the panel.
+        if (signal.aborted || this.followers.get(sessionId) !== follower) break
+        if (next.done === true) break
+        if (isRecordLike(next.value)
+          && next.value.type === 'assistant-stream'
+          && isRecordLike(next.value.frame)) {
+          this.queue.push({
+            rpcId: randomId(),
+            method: 'session/assistant-stream',
+            payload: { sessionId, frame: next.value.frame },
+          })
+          continue
+        }
+        if (!isSessionEventEntry(next.value)) {
+          throw new TypeError('session/follow emitted an invalid incremental frame')
+        }
+        this.queue.push({
+          rpcId: randomId(),
+          method: 'session/event',
+          payload: { type: 'session/event', sessionId, event: next.value.event },
+        })
+      }
+      if (!signal.aborted && this.followers.get(sessionId) === follower) {
+        throw new Error('session/follow ended unexpectedly')
+      }
+    } catch (error) {
+      if (!signal.aborted && this.followers.get(sessionId) === follower) this.queue.fail(error)
+    } finally {
+      await iterator.return?.()
+      if (this.followers.get(sessionId) === follower) {
+        follower.controller.abort(new Error('panel Session follower ended'))
+        this.followers.delete(sessionId)
+      }
+    }
+  }
+
+  /**
+   * Pump `session/observeState` frames into `session/state` panel events.
+   * @param sessionId - session being observed.
+   * @param follower - the follower that owns this pump.
+   * @param iterator - the state iterator.
+   * @param signal - aborted on follower replacement or generation teardown.
+   * @param kind - observer kind; only `'state'` is consumed in v1.
+   */
+  private async pumpSessionObserver(
+    sessionId: string,
+    follower: SessionFollower,
+    iterator: AsyncIterator<unknown>,
+    signal: AbortSignal,
+    kind: 'state',
+  ): Promise<void> {
+    try {
+      while (!signal.aborted) {
+        const next = await iterator.next()
+        if (signal.aborted || this.followers.get(sessionId) !== follower) return
+        if (next.done === true) throw new Error('session state observation ended unexpectedly')
+        const value = next.value
+        if (!isRecordLike(value)
+          || !Number.isSafeInteger(value.cursor)
+          || typeof value.active !== 'boolean'
+          || typeof value.running !== 'boolean'
+          || (value.queue !== null && !Array.isArray(value.queue))
+          || !Array.isArray(value.pendingInput)) {
+          throw new TypeError('session/observeState emitted an invalid state')
+        }
+        this.queue.push({
+          rpcId: randomId(),
+          method: `session/${kind}`,
+          payload: { sessionId, ...value },
+        })
+      }
+    } catch (error) {
+      if (!signal.aborted && this.followers.get(sessionId) === follower) throw error
+    } finally {
+      await iterator.return?.()
+    }
+  }
+
+  /**
+   * Observe one tracked pump so a failure never becomes an unhandled rejection.
+   * @param task - pump promise.
+   */
+  private track(task: Promise<void>): void {
+    const tracked = task.catch((error: unknown) => {
+      if (!this.signal.aborted) this.queue.fail(error)
+    })
+    this.tasks.add(tracked)
+    void tracked.finally(() => { this.tasks.delete(tracked) })
+  }
+
+  /**
+   * POST one answer to the gateway's `$events/result` HTTP RPC.
+   *
+   * `$events/result` is a Gateway-owned endpoint, not a Typert Remote, so it
+   * goes through Connection's shared Fetch handler rather than
+   * `gateway.invoke`. The response is a `server-response` envelope whose
+   * `result.ok` decides success; a rejected envelope becomes a coded throw.
+   * @param clientId - the `$events` client id from the ready frame.
+   * @param eventId - the waterfall being answered.
+   * @param outcome - `next`, `result`, or `rejected`.
+   * @param signal - aborted if the connection drops mid-delivery.
+   */
+  private async sendResult(
+    clientId: string,
+    eventId: string,
+    outcome: RemoteEventOutcome,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const handler = this.fetchHandler
+    if (handler === undefined) {
+      throw new Error('$events/result transport is unavailable (connection.createSharedFetchHandler missing)')
+    }
+    const rpcId = randomId()
+    const request = new Request('http://dsh.internal/api/$events/result', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId,
+        method: '$events/result',
+        payload: { args: { clientId, eventId, outcome } },
+      }),
+      signal,
+    })
+    const response = await handler.fetch(request, this.peer)
+    if (!response.ok) {
+      throw new Error(`$events/result transport failed with HTTP ${String(response.status)}: ${await response.text()}`)
+    }
+    const envelope: unknown = await response.json()
+    if (!isRecordLike(envelope)
+      || envelope.type !== 'server-response'
+      || envelope.rpcId !== rpcId
+      || !isRecordLike(envelope.result)
+      || typeof envelope.result.ok !== 'boolean') {
+      throw new TypeError('$events/result returned an invalid server-response')
+    }
+    if (envelope.result.ok === true) return
+    const error = isRecordLike(envelope.result.error) ? envelope.result.error : {}
+    const failure = new Error(
+      typeof error.message === 'string' ? error.message : '$events/result was rejected',
+    ) as Error & { code?: string; details?: unknown }
+    if (typeof error.code === 'string') failure.code = error.code
+    if (error.details !== undefined) failure.details = error.details
+    throw failure
+  }
+}
+
+/** A fresh opaque correlation id for host-generated event frames. */
+function randomId(): string {
+  return `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+/** Map a panel `RespondResult` to the gateway's `$events/result` outcome. */
+function respondOutcome(result: RespondResult): RemoteEventOutcome {
+  if (result.ok) {
+    // ask_user_question panels send {value:{sessionId, answer:{answers:[...]}}};
+    // the gateway wants the inner `answer` object as the waterfall value.
+    const value = isRecordLike(result.value) && isRecordLike(result.value.answer)
+      ? result.value.answer
+      : result.value
+    return value === undefined ? { kind: 'result' } : { kind: 'result', value }
+  }
+  return {
+    kind: 'rejected',
+    error: {
+      name: 'Error',
+      message: result.error.message,
+      code: result.error.code,
+      details: result.error.details,
+    },
+  }
+}
+
+/** Validate one `session/follow` snapshot frame. */
+function isSessionSnapshot(value: unknown): value is {
+  readonly type: 'snapshot'
+  readonly cursor: number
+  readonly records: readonly unknown[]
+  readonly hasMore: boolean
+  readonly projections?: unknown
+  readonly assistantStream?: unknown
+} {
+  return isRecordLike(value)
+    && value.type === 'snapshot'
+    && Number.isSafeInteger(value.cursor)
+    && (value.cursor as number) >= -1
+    && (value.cursor as number) !== Number.MAX_SAFE_INTEGER
+    && Array.isArray(value.records)
+    && typeof value.hasMore === 'boolean'
+}
+
+/** Validate one durable `{type:'event', event}` history record. */
+function isSessionEventEntry(value: unknown): value is {
+  readonly type: 'event'
+  readonly event: Record<string, unknown>
+} {
+  return isRecordLike(value) && value.type === 'event' && isRecordLike(value.event)
+}
+
+/** Validate the `$events` ready frame. */
+function isRemoteEventReady(value: unknown): value is { readonly type: 'ready'; readonly clientId: string } {
+  return isRecordLike(value)
+    && value.type === 'ready'
+    && typeof value.clientId === 'string'
+    && value.clientId.length > 0
+}
+
+/** Convert a follow snapshot into the panel's `session.history` result shape. */
+function historyValue(snapshot: SessionSnapshot): Record<string, unknown> {
+  return {
+    events: snapshot.records.map((record) => {
+      if (!isSessionEventEntry(record)) throw new TypeError('session history carried an invalid record')
+      return { event: record.event }
+    }),
+    hasMore: snapshot.hasMore,
+    ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
+    ...(snapshot.assistantStream === undefined ? {} : { assistantStream: snapshot.assistantStream }),
+    ...(snapshot.snapshotId === undefined ? {} : { snapshotId: snapshot.snapshotId }),
+  }
+}
+
+/** Convert a `session/events` page into the panel's history result shape. */
+function historyPageValue(page: unknown): Record<string, unknown> {
+  if (!isRecordLike(page) || !Array.isArray(page.records) || typeof page.hasMore !== 'boolean') {
+    throw new TypeError('session/events returned an invalid history page')
+  }
+  return historyValue({
+    cursor: -1,
+    records: page.records,
+    hasMore: page.hasMore,
+    ...(page.projections === undefined ? {} : { projections: page.projections }),
+  })
+}
+
+/**
+ * Read an optional non-negative safe integer from a payload.
+ * @param payload - call payload.
+ * @param key - field name.
+ * @returns the value, or `undefined` when absent.
+ * @throws TypeError when present but malformed.
+ */
+function optionalNonNegativeInteger(payload: unknown, key: string): number | undefined {
+  if (!isRecordLike(payload) || !(key in payload) || payload[key] === undefined) return undefined
+  const value = payload[key]
+  if (!Number.isSafeInteger(value) || (value as number) < 0 || Object.is(value, -0)) {
+    throw new TypeError(`${key} must be a non-negative safe integer`)
+  }
+  return value as number
+}
+
+/**
+ * Read an optional positive safe integer from a payload.
+ * @param payload - call payload.
+ * @param key - field name.
+ * @returns the value, or `undefined` when absent.
+ * @throws TypeError when present but malformed.
+ */
+function optionalPositiveInteger(payload: unknown, key: string): number | undefined {
+  if (!isRecordLike(payload) || !(key in payload) || payload[key] === undefined) return undefined
+  const value = payload[key]
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new TypeError(`${key} must be a positive safe integer`)
+  }
+  return value as number
+}
+
+/**
+ * One-shot history snapshot when no event generation is running.
+ *
+ * Opens `session/follow`, reads the opening snapshot, then aborts the
+ * subscription — no follower is left behind, so nothing pumps for a session
+ * the panel is not watching.
+ * @param gateway - host gateway.
+ * @param peer - the panel Peer.
+ * @param sessionId - session to read.
+ * @param outerSignal - caller cancellation.
+ * @param maxMessages - optional history bound.
+ * @returns the snapshot.
+ */
+async function oneShotSessionSnapshot(
+  gateway: HostGateway,
+  peer: HostPeerLike | undefined,
+  sessionId: string,
+  outerSignal: AbortSignal,
+  maxMessages?: number,
+): Promise<SessionSnapshot> {
+  if (peer === undefined) throw new Error('panel session Peer is unavailable')
+  const controller = new AbortController()
+  const signal = AbortSignal.any([outerSignal, controller.signal])
+  signal.throwIfAborted()
+  const source = await openWireStream(
+    gateway,
+    peer,
+    'session/follow',
+    {
+      args: {
+        request: {
+          address: { kind: 'session', sessionId },
+          activate: false,
+          assistantStream: true,
+          ...(maxMessages === undefined ? {} : { maxMessages }),
+        },
+      },
+    },
+    signal,
+  )
+  const iterator = withAbort(source, signal)[Symbol.asyncIterator]()
+  try {
+    const first = await iterator.next()
+    if (signal.aborted) throw signal.reason ?? new Error('panel history read aborted')
+    if (first.done === true || !isSessionSnapshot(first.value)) {
+      throw new TypeError('session/follow did not begin with a snapshot')
+    }
+    return {
+      cursor: first.value.cursor,
+      records: first.value.records,
+      hasMore: first.value.hasMore,
+      ...(first.value.projections === undefined ? {} : { projections: first.value.projections }),
+      ...(first.value.assistantStream === undefined ? {} : { assistantStream: first.value.assistantStream }),
+    }
+  } finally {
+    controller.abort(new Error('Session snapshot received'))
+    await iterator.return?.(undefined)
+  }
+}
+
+/**
+ * Build the panel adapter the BridgeServer drives RPCs with.
+ *
+ * Options are read once at construction, so later mutation of the options
+ * object cannot change an in-flight event pump. The returned object is a
+ * plain structural {@link HostApi}; no gateway package is required to call it.
+ * @param options - gateway, optional connection/logger.
+ * @returns the bound adapter.
+ */
+export function createHostApi(options: HostApiOptions): HostApi {
+  const gateway = options.gateway
+  const connection = options.connection
+  const logger = options.logger
+
+  const peer = createPanelPeer(connection, logger)
+  const fetchHandler = createFetchHandler(connection, logger)
+  const extensionSessions = new ExtensionSessionRegistry()
+  let activeEvents: EventGeneration | undefined
+
+  const api: HostApi = {
+    async call(call: HostRpcCall): Promise<HostRpcResult> {
+      if (!isPanelRpcMethod(call.method)) {
+        return notFound(`${call.method} is unavailable`)
+      }
+      if (call.method === 'session.history') return sessionHistory(call)
+      const target = invokeTarget(call)
+      if ('error' in target) return { ok: false, error: target.error }
+      // Every dispatch names a Peer explicitly (assertPeerLive reads
+      // peer.signal); a host that cannot provide one is a reduce/omit-host,
+      // answered exactly like the BridgeServer's own missing-api degrade.
+      if (peer === undefined) return notFound('session RPC is unavailable on this host')
+      try {
+        // Deferred Sessions have no history call with which to establish the
+        // follower. Open it after materialization and before prompt admission,
+        // so the first user/turn events cannot race past the extension.
+        if (call.method === 'session.prompt') {
+          const sessionId = sessionIdOf(call.payload)
+          if (sessionId !== undefined) await activeEvents?.ensureSessionFollow(sessionId, call.signal)
+        }
+        const value = await gateway.invoke({
+          namespace: target.namespace,
+          method: target.method,
+          args: target.args,
+          peer,
+          signal: call.signal,
+        })
+        // Claim ownership only after a successful create/prompt. A failed
+        // prompt against a Desktop session must not steal later questions away
+        // from the native waterfall.
+        if (call.method === 'session.create' || call.method === 'session.prompt') {
+          extensionSessions.note(sessionIdOf(call.payload))
+          extensionSessions.note(sessionIdOf(value))
+          if (typeof value === 'string') extensionSessions.note(value)
+        }
+        return { ok: true, value }
+      } catch (error) {
+        return { ok: false, error: normalizeFailure(gateway, error) }
+      }
+    },
+
+    events(signal: AbortSignal): AsyncIterable<HostEventFrame> {
+      const wire = readWireStream(gateway)
+      if (peer === undefined || wire === undefined) {
+        logger?.info?.(
+          peer === undefined
+            ? 'dsh-zotero: panel Peer unavailable; panel session RPC disabled'
+            : 'dsh-zotero: panel event stream unavailable (host has no wireStream)',
+        )
+        return EMPTY_EVENT_STREAM
+      }
+      const generation = new EventGeneration(
+        gateway,
+        peer,
+        fetchHandler,
+        extensionSessions,
+        logger,
+        signal,
+      )
+      const previous = activeEvents
+      activeEvents = generation
+      return driveGeneration(generation, previous)
+    },
+
+    respond(rpcId: string, result: RespondResult, signal: AbortSignal): Promise<unknown> {
+      const generation = activeEvents
+      if (generation === undefined) return Promise.resolve({ accepted: false, reason: 'not-pending' })
+      // A transport failure must REJECT (the BridgeServer correlates it into a
+      // `respond.result` error so the panel keeps its card and can retry).
+      // Returning {accepted:false} here would be read as "settled elsewhere"
+      // by the panel and silently drop the approval.
+      return generation.respond(rpcId, result, signal).catch((error: unknown) => {
+        logger?.warn(`dsh-zotero: panel respond failed: ${unexpectedMessage(error)}`)
+        throw error
+      })
+    },
+  }
+
+  /**
+   * Dispose the previous generation, start the new one, and drain its frames.
+   *
+   * The `finally` guarantees the queue ends and every follower pump stops even
+   * when the BridgeServer consumer aborts mid-frame.
+   * @param generation - the new generation.
+   * @param previous - the generation it replaces, if any.
+   * @returns frames for the BridgeServer event pump.
+   */
+  async function* driveGeneration(
+    generation: EventGeneration,
+    previous: EventGeneration | undefined,
+  ): AsyncGenerator<HostEventFrame> {
+    try {
+      await previous?.dispose()
+      generation.start()
+      yield* generation.events()
+    } finally {
+      if (activeEvents === generation) activeEvents = undefined
+      await generation.dispose()
+    }
+  }
+
+  /**
+   * `session.history` is a snapshot read, not a unary Remote: it opens
+   * `session/follow` and returns the panel's history page shape.
+   * @param call - the history RPC call.
+   * @returns the history page, or a normalized failure.
+   */
+  async function sessionHistory(call: HostRpcCall): Promise<HostRpcResult> {
+    const sessionId = sessionIdOf(call.payload)
+    if (sessionId === undefined) return badRequest('session.history requires a non-empty sessionId')
+    let beforeSeq: number | undefined
+    let maxMessages: number | undefined
+    try {
+      beforeSeq = optionalNonNegativeInteger(call.payload, 'beforeSeq')
+      maxMessages = optionalPositiveInteger(call.payload, 'maxMessages')
+    } catch (error) {
+      return badRequest(error instanceof Error ? error.message : 'session.history pagination is invalid')
+    }
+    // A host without a panel Peer cannot serve any session RPC, including the
+    // paging path; answer the same degrade as `call`.
+    if (peer === undefined) return notFound('session RPC is unavailable on this host')
+    try {
+      if (beforeSeq !== undefined) {
+        const page = await gateway.invoke({
+          namespace: 'session',
+          method: 'events',
+          args: {
+            request: {
+              address: { kind: 'session', sessionId },
+              beforeSeq,
+              ...(maxMessages === undefined ? {} : { maxMessages }),
+            },
+          },
+          peer,
+          signal: call.signal,
+        })
+        return { ok: true, value: historyPageValue(page) }
+      }
+      const snapshot = activeEvents === undefined
+        ? await oneShotSessionSnapshot(gateway, peer, sessionId, call.signal, maxMessages)
+        : await activeEvents.openSessionHistory(sessionId, call.signal, maxMessages)
+      return { ok: true, value: historyValue(snapshot) }
+    } catch (error) {
+      return { ok: false, error: normalizeFailure(gateway, error) }
+    }
+  }
+
+  return api
 }
