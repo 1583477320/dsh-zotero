@@ -7,6 +7,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node -e \"require('node:fs').mkdirSync('dist', { recursive: true }); console.log('TODO: zip manifest.json, bootstrap.js, and src/ into dist/dsh-zotero.xpi (Task 9)')\""
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
   }
 }
