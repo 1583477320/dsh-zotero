@@ -9,9 +9,10 @@
  * Correlation ids (`id`) are minted by the requestor and echoed by the
  * responder; they are opaque strings, never parsed.
  *
- * Unlike the browser bridge this protocol is tool-dispatch only: the client
- * vocabulary is `hello`, `tool.result`, and `pong`, with no rpc/respond
- * waterfall and no event stream.
+ * Unlike the browser bridge this protocol carries two channels over the same
+ * socket: tool dispatch (`tool.call`/`tool.result`) and a side-panel RPC
+ * waterfall (`rpc`/`rpc.result`, `respond`/`respond.result`) with server-push
+ * `event` frames for streaming deltas and approval requests.
  *
  * @module
  */
@@ -95,6 +96,15 @@ export interface BridgeCaps {
  */
 export const DEFAULT_BRIDGE_CAPS = { zoteroVersion: '', readOnly: false, supportsReaderText: false } as const satisfies BridgeCaps
 
+/**
+ * Result the panel returns for a server `event` (an approval card, a user
+ * question, ...). `details` is mandatory on failure: the parser never
+ * defaults a missing object to `{}`, so a truncated frame is rejected.
+ */
+export type RespondResult =
+  | { ok: true; value?: unknown }
+  | { ok: false; error: { code: string; message: string; details: Record<string, unknown> } }
+
 /** Frames sent by the Zotero extension to the bridge plugin. */
 export type ClientFrame =
   /** First frame, within HELLO_TIMEOUT_MS of socket open. */
@@ -102,6 +112,10 @@ export type ClientFrame =
   /** Result of a previously dispatched tool call. */
   | { t: 'tool.result'; id: string; ok: true; result: unknown }
   | { t: 'tool.result'; id: string; ok: false; error: ToolError }
+  /** Panel-originated RPC call; the server answers with `rpc.result`. */
+  | { t: 'rpc'; id: string; method: string; payload: unknown }
+  /** Panel answer to a server `event`; the server answers with `respond.result`. */
+  | { t: 'respond'; id: string; rpcId: string; result: RespondResult }
   /** Liveness reply. */
   | { t: 'pong' }
 
@@ -117,14 +131,53 @@ export type ServerFrame =
   | { t: 'ping' }
   /** Fatal connection error; the client should re-authenticate. */
   | { t: 'error'; code: string; message: string }
+  /** Outcome of a panel `rpc` call: a value, or a machine-readable failure. */
+  | { t: 'rpc.result'; id: string; ok: true; result: unknown }
+  | { t: 'rpc.result'; id: string; ok: false; error: { code: string; message: string } }
+  /** Outcome of delivering a panel `respond` answer for an event. */
+  | { t: 'respond.result'; id: string; ok: true; result: unknown }
+  | { t: 'respond.result'; id: string; ok: false; error: { code: string; message: string } }
+  /** Server-push frame (streaming delta, approval request) for an open RPC. */
+  | { t: 'event'; frame: { rpcId: string; method: string; payload: unknown } }
 
 /** Any frame on the wire. */
 export type BridgeFrame = ClientFrame | ServerFrame
 
 /**
+ * RPC methods the side panel may call, in v1. These are gateway method names;
+ * exact payload contracts land in Task P2.
+ */
+export const PANEL_RPC_METHODS = [
+  // List the sessions the panel may see or resume.
+  'session.list',
+  // Create (or resume) a session and return its id.
+  'session.create',
+  // Send a prompt and receive streamed `event` deltas for the session.
+  'session.prompt',
+  // Stop an in-flight prompt for a session.
+  'session.cancel',
+  // Read the stored message history of a session.
+  'session.history',
+  // Read the current lifecycle state of a session.
+  'session.state',
+  // Hand Zotero context (selection or reader text) to the next prompt.
+  'context.share',
+  // Return the host webapp URL the panel can link to.
+  'web.advertisedUrl',
+] as const
+
+/** Literal union of every method in {@link PANEL_RPC_METHODS}. */
+export type PanelRpcMethod = (typeof PANEL_RPC_METHODS)[number]
+
+/** Type guard for the panel RPC method whitelist. */
+export function isPanelRpcMethod(method: string): method is PanelRpcMethod {
+  return (PANEL_RPC_METHODS as readonly string[]).includes(method)
+}
+
+/**
  * Type guard: is this frame one the SERVER may send? Client-only shapes
- * (hello/tool.result/pong) narrow out, so server-side consumers never
- * dispatch on their own request vocabulary.
+ * (hello/tool.result/pong/rpc/respond) narrow out, so server-side consumers
+ * never dispatch on their own request vocabulary.
  * @param frame - parsed frame.
  * @returns true for server-sendable frames.
  */
@@ -135,6 +188,9 @@ export function isServerFrame(frame: BridgeFrame): frame is ServerFrame {
     case 'tool.cancel':
     case 'ping':
     case 'error':
+    case 'rpc.result':
+    case 'respond.result':
+    case 'event':
       return true
     default:
       return false
@@ -174,6 +230,16 @@ export function parseFrame(text: string): BridgeFrame | undefined {
       return isToolError(frame.error)
         ? { t: 'tool.result', id: frame.id, ok: false, error: frame.error }
         : undefined
+    case 'rpc':
+      // The payload VALUE may be any JSON value; only the key must exist.
+      return typeof frame.id === 'string' && typeof frame.method === 'string' && 'payload' in frame
+        ? { t: 'rpc', id: frame.id, method: frame.method, payload: frame.payload }
+        : undefined
+    case 'respond':
+      return typeof frame.id === 'string' && typeof frame.rpcId === 'string'
+        && isRespondResult(frame.result)
+        ? { t: 'respond', id: frame.id, rpcId: frame.rpcId, result: frame.result }
+        : undefined
     case 'pong':
       return { t: 'pong' }
     case 'hello.ok':
@@ -201,6 +267,31 @@ export function parseFrame(text: string): BridgeFrame | undefined {
       return typeof frame.code === 'string' && typeof frame.message === 'string'
         ? { t: 'error', code: frame.code, message: frame.message }
         : undefined
+    case 'rpc.result':
+      if (typeof frame.id !== 'string' || (frame.ok !== true && frame.ok !== false)) return undefined
+      if (frame.ok === true) {
+        // Success requires the `result` KEY, whatever its value.
+        return 'result' in frame ? { t: 'rpc.result', id: frame.id, ok: true, result: frame.result } : undefined
+      }
+      return isFrameError(frame.error)
+        ? { t: 'rpc.result', id: frame.id, ok: false, error: frame.error }
+        : undefined
+    case 'respond.result':
+      if (typeof frame.id !== 'string' || (frame.ok !== true && frame.ok !== false)) return undefined
+      if (frame.ok === true) {
+        return 'result' in frame ? { t: 'respond.result', id: frame.id, ok: true, result: frame.result } : undefined
+      }
+      return isFrameError(frame.error)
+        ? { t: 'respond.result', id: frame.id, ok: false, error: frame.error }
+        : undefined
+    case 'event': {
+      const body = frame.frame
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) return undefined
+      const event = body as Record<string, unknown>
+      return typeof event.rpcId === 'string' && typeof event.method === 'string' && 'payload' in event
+        ? { t: 'event', frame: { rpcId: event.rpcId, method: event.method, payload: event.payload } }
+        : undefined
+    }
     default:
       return undefined
   }
@@ -216,8 +307,36 @@ function isCaps(value: unknown): value is BridgeCaps {
 }
 
 /** Validate a tool error: open code set, but both fields are strings. */
-function isToolError(value: unknown): value is ToolError {
+export function isToolError(value: unknown): value is ToolError {
   return typeof value === 'object' && value !== null
+    && typeof (value as Record<string, unknown>).code === 'string'
+    && typeof (value as Record<string, unknown>).message === 'string'
+}
+
+/**
+ * Validate a {@link RespondResult}: `ok:true` carries an optional `value`;
+ * `ok:false` requires an error with string `code`/`message` and an OBJECT
+ * `details` — a missing or mistyped details field rejects the frame (no
+ * defaulting to `{}`).
+ * @param value - candidate result.
+ * @returns true when the value is a well-formed respond result.
+ */
+export function isRespondResult(value: unknown): value is RespondResult {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const result = value as Record<string, unknown>
+  if (result.ok === true) return true
+  if (result.ok !== false) return false
+  const error = result.error
+  if (typeof error !== 'object' || error === null || Array.isArray(error)) return false
+  const details = (error as Record<string, unknown>).details
+  return typeof (error as Record<string, unknown>).code === 'string'
+    && typeof (error as Record<string, unknown>).message === 'string'
+    && typeof details === 'object' && details !== null && !Array.isArray(details)
+}
+
+/** Validate an `rpc.result`/`respond.result` error: string code and message. */
+function isFrameError(value: unknown): value is { code: string; message: string } {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
     && typeof (value as Record<string, unknown>).code === 'string'
     && typeof (value as Record<string, unknown>).message === 'string'
 }
