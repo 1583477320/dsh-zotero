@@ -364,6 +364,31 @@ test('mount() builds a header (title + ×) and a body with a placeholder label',
   assert.equal(record.placeholder, placeholder);
 });
 
+test('getBody(window) exposes the body vbox for the chat UI, and is null when unmounted', () => {
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+
+  // Before mount there is no body to hand out.
+  assert.equal(shell.getBody(win), null);
+  assert.equal(shell.getBody(null), null);
+
+  const record = shell.mount(win);
+  const body = shell.getBody(win);
+  assert.ok(body, 'getBody returns the body element');
+  assert.equal(body, record.body, 'same body mount() built');
+  assert.equal(body.getAttribute('class'), 'dsh-zotero-panel-body');
+
+  // It is an additive read-only seam: toggling visibility must not unmount,
+  // so the chat UI keeps its container.
+  shell.setVisible(win, false);
+  assert.equal(shell.getBody(win), body, 'body survives setVisible(false)');
+
+  shell.unmount(win);
+  assert.equal(shell.getBody(win), null, 'body gone after unmount');
+  assert.doesNotThrow(() => shell.getBody(win), 'repeated reads are safe');
+});
+
 test('mount() is idempotent: a second mount does not duplicate splitter/panel', () => {
   const ns = loadNs();
   const { shell } = createShell(ns);

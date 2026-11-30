@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Build `dist/dsh-zotero.xpi` — a deterministic ZIP (store method, fixed
- * timestamp) containing the ten files Zotero needs.
+ * timestamp) containing the thirteen files Zotero needs.
  *
  * Uses only Node builtins: a ~60-line ZIP writer/reader, a CRC-32 table, and
  * a spawn of `scripts/check-protocol.mjs` that must pass before any bytes are
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
-/** The ten files that go into the XPI, in stable order. */
+/** The thirteen files that go into the XPI, in stable order. */
 export const XPI_FILES = [
   'manifest.json',
   'bootstrap.js',
@@ -29,9 +29,12 @@ export const XPI_FILES = [
   'src/protocol.js',
   'src/discovery.js',
   'src/bridge-client.js',
+  'src/panel-client.js',
   'src/tools.js',
+  'src/context.js',
   'src/panel-shell.js',
   'src/menu.js',
+  'src/panel-ui.js',
 ];
 
 /** Expected addon id, asserted against the embedded manifest. */

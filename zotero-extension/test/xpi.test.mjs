@@ -9,7 +9,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const outPath = path.join(root, 'dist', 'dsh-zotero.xpi');
 
-/** The ten files the XPI must carry. */
+/** The thirteen files the XPI must carry. */
 const EXPECTED_FILES = [
   'manifest.json',
   'bootstrap.js',
@@ -18,12 +18,15 @@ const EXPECTED_FILES = [
   'src/protocol.js',
   'src/discovery.js',
   'src/bridge-client.js',
+  'src/panel-client.js',
   'src/tools.js',
+  'src/context.js',
   'src/panel-shell.js',
   'src/menu.js',
+  'src/panel-ui.js',
 ];
 
-test('build produces a readable XPI containing exactly the ten shipped files', async () => {
+test('build produces a readable XPI containing exactly the thirteen shipped files', async () => {
   const summary = await buildXpi({ outPath });
   assert.equal(summary.fileCount, EXPECTED_FILES.length);
   assert.ok(fs.existsSync(outPath));
@@ -39,6 +42,7 @@ test('the embedded manifest parses with the expected Zotero addon id', async () 
   assert.ok(manifestEntry, 'manifest.json missing from the XPI');
 
   const manifest = JSON.parse(manifestEntry.data.toString('utf8'));
+  assert.equal(manifest.version, '0.3.0', 'panel feature release version');
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.applications.zotero.id, 'dsh-zotero@dsh.local');
   assert.equal(manifest.applications.zotero.strict_min_version, '10.0');
@@ -59,8 +63,8 @@ test('the zip is self-describing: EOCD counts match the central directory', asyn
   await buildXpi({ outPath });
   const buf = fs.readFileSync(outPath);
   const entries = readZipEntries(buf);
-  assert.equal(entries.length, 10);
+  assert.equal(entries.length, 13);
   // A ZIP ends with the 22-byte end-of-central-directory record.
   assert.equal(buf.readUInt32LE(buf.length - 22), 0x06054b50);
-  assert.equal(buf.readUInt16LE(buf.length - 22 + 10), 10, 'EOCD entry count');
+  assert.equal(buf.readUInt16LE(buf.length - 22 + 10), 13, 'EOCD entry count');
 });

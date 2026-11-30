@@ -4,7 +4,7 @@
  * `Components`, and `Zotero` available as globals; there is no `window`
  * global, so the main window is always obtained from `Zotero.getMainWindow()`.
  *
- * The five shipped modules under src/ are classic scripts (Zotero's subscript
+ * The nine shipped modules under src/ are classic scripts (Zotero's subscript
  * loader cannot parse ESM). They are evaluated with
  * `Services.scriptloader.loadSubScriptWithOptions` into a plain object
  * (`ctx`) used as the subscript target, and they publish themselves on the
@@ -32,20 +32,45 @@ var _discoveredWsUrl = undefined;
 var _panelShell = null;
 var _shellMountedWindows = new Set();
 
+/**
+ * Chat panel runtime (Task P8): one session-RPC client shared by every
+ * window's panel UI, one context collector (bound to the main Zotero pane),
+ * and the per-window UI controllers. The panel-client rides the SAME
+ * BridgeClient as the twelve tools — a second socket would displace the
+ * tool channel.
+ */
+var _panelClient = null;
+var _contextCollector = null;
+var _panelUiModule = null;
+/** window -> createPanelUi() controller. */
+var _panelUis = new Map();
+
 /** Pref namespace used by this extension (second arg `true` = not under extensions.zotero.). */
 var PREF_TOKEN = 'dsh-zotero.token';
 var PREF_LAST_CONFIG = 'dsh-zotero.lastConfigUrl';
 var PREF_ENABLED = 'dsh-zotero.enabled';
 var PREF_PANEL_VISIBLE = 'dsh-zotero.panelVisible';
+var PREF_SESSION_ID = 'dsh-zotero.sessionId';
 
-/** Shipped modules, in dependency order: protocol first, menu last. */
+/**
+ * Shipped modules, in dependency order. P8's three additions keep the
+ * relative constraints: panel-client AFTER bridge-client (it needs
+ * `onFrame`/`send`), context AFTER tools (`extractReaderText` /
+ * `createZoteroFacade`), and panel-ui LAST because it consumes the panel
+ * client, the context collector and every other module. The P6 pair
+ * (panel-shell then menu) keeps its original order: panel-shell receives
+ * its strings table at construction, not at load time.
+ */
 var SHIPPED_MODULES = [
   'src/protocol.js',
   'src/discovery.js',
   'src/bridge-client.js',
+  'src/panel-client.js',
   'src/tools.js',
+  'src/context.js',
   'src/panel-shell.js',
   'src/menu.js',
+  'src/panel-ui.js',
 ];
 
 function log(message) {
@@ -228,10 +253,13 @@ async function _doStartup(rootURI) {
     ctx.DSHZotero = globalThis.DSHZotero;
   }
   var ns = ctx.DSHZotero;
-  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.tools
-    || !ns.panelShell || !ns.menu) {
+  if (!ns || !ns.protocol || !ns.discovery || !ns.bridgeClient || !ns.panelClient
+    || !ns.tools || !ns.context || !ns.panelShell || !ns.menu || !ns.panelUi) {
     throw new Error('shipped modules did not attach the DSHZotero namespace to the subscript target');
   }
+  // Capture the module handle: _doStartup's `ns` is local, but window
+  // callbacks (onMainWindowLoad) run later and still need to build UIs.
+  _panelUiModule = ns.panelUi;
   log('modules loaded: ' + SHIPPED_MODULES.join(', '));
 
   // -- 5. assistant panel shell + menubar controller ------------------------
@@ -403,6 +431,10 @@ async function _doStartup(rootURI) {
       log('bridge state: ' + state);
       // The menu is driven exclusively by this callback — never by polling.
       refreshMenus();
+      // So is the chat panel's disconnect banner / composer gate. The
+      // shipped BridgeClient exposes onStateChange only as a constructor
+      // option, so bootstrap is the push seam for panel-ui.js.
+      notifyPanelBridgeState(state);
     },
     log: function (message) {
       log(message);
@@ -423,6 +455,68 @@ async function _doStartup(rootURI) {
   ctx.discovery = discovery;
   ctx.facade = facade;
   ctx.stopping = false;
+
+  // -- 11b. panel session-RPC + context collector (Task P8) ----------------
+  // Both are built AFTER the BridgeClient so the panel can share its socket,
+  // and BEFORE the window mounts so a freshly opened panel is never drawn
+  // twice. Every step is guarded: a failure here must not take the twelve
+  // tools down with it.
+  if (!_panelClient) {
+    try {
+      _panelClient = ns.panelClient.createPanelClient({
+        bridgeClient: client,
+        strings: ns.panelUi.stringsForLocale(detectLocale()),
+        log: function (message) {
+          log(message);
+        },
+      });
+      log('panel session-RPC client created');
+    } catch (error) {
+      logError(error);
+      _panelClient = null;
+    }
+  }
+  if (!_contextCollector) {
+    try {
+      _contextCollector = ns.context.createContextCollector({
+        Zotero: Zotero,
+        ZoteroPane: ZoteroPane,
+        Zotero_Tabs: Zotero_Tabs,
+        getMainWindow: function () {
+          try {
+            return Zotero.getMainWindow ? Zotero.getMainWindow() : null;
+          } catch (_error) {
+            return null;
+          }
+        },
+        strings: contextStringsForLocale(detectLocale()),
+        log: function (message) {
+          log(message);
+        },
+      });
+      log('panel context collector created');
+    } catch (error) {
+      // The collector is optional: the chip then always reports 无可附加的上下文.
+      logError(error);
+      _contextCollector = null;
+    }
+  }
+
+  if (_shutdownRequested) {
+    teardownPanelRuntime();
+    try {
+      await client.stop();
+    } catch (_error) {
+      // ignore
+    }
+    return;
+  }
+
+  // Fill every window whose shell mounted before the RPC layer existed
+  // (onMainWindowLoad can arrive while startup is still awaiting Zotero).
+  _shellMountedWindows.forEach(function (win) {
+    mountPanelUiForWindow(win);
+  });
 
   // -- 12. window unload listener ------------------------------------------
   if (_mainWindow && typeof _mainWindow.addEventListener === 'function') {
@@ -876,6 +970,187 @@ function applySavedPanelVisibility(win) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Chat panel UI (Task P8)
+// ---------------------------------------------------------------------------
+
+/**
+ * Raw BridgeClient lifecycle state for the chat UI. Unlike
+ * {@link currentBridgeState} (which reports the user's `paused` toggle to
+ * the menu), the panel only cares whether the socket is `ready`: the
+ * composer gate is `state === 'ready'` and the disconnect banner shows for
+ * every other live state.
+ *
+ * @returns {string} `idle` | `connecting` | `authenticating` | `ready` | `stopped`.
+ */
+function panelBridgeState() {
+  var ctx = _ctx;
+  var client = ctx ? ctx.bridgeClient : null;
+  if (!client) return 'idle';
+  var state = client.state;
+  return typeof state === 'string' && state !== '' ? state : 'idle';
+}
+
+/** Best-effort zh/en label table for `src/context.js` item summaries. */
+function contextStringsForLocale(locale) {
+  var value = typeof locale === 'string' ? locale.toLowerCase() : '';
+  if (value.indexOf('zh') === 0) {
+    return {
+      title: '标题',
+      itemType: '类型',
+      year: '年份',
+      author: '作者',
+      collections: '分类',
+      abstract: '摘要',
+    };
+  }
+  return {
+    title: 'Title',
+    itemType: 'Type',
+    year: 'Year',
+    author: 'Author',
+    collections: 'Collections',
+    abstract: 'Abstract',
+  };
+}
+
+/** Read the persisted chat session id (`dsh-zotero.sessionId`). */
+function readSessionIdPref() {
+  try {
+    var value = Zotero.Prefs.get(PREF_SESSION_ID, true);
+    return typeof value === 'string' ? value : '';
+  } catch (_error) {
+    return '';
+  }
+}
+
+/** Persist the chat session id; best effort, never blocks the UI. */
+function writeSessionIdPref(sessionId) {
+  try {
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      Zotero.Prefs.set(PREF_SESSION_ID, sessionId, true);
+    }
+  } catch (error) {
+    log('could not persist ' + PREF_SESSION_ID + ': ' + messageOf(error));
+  }
+}
+
+/** Push one BridgeClient lifecycle transition into every live panel UI. */
+function notifyPanelBridgeState(state) {
+  _panelUis.forEach(function (ui, win) {
+    try {
+      ui.setBridgeState(state);
+    } catch (error) {
+      log('panel UI in window ' + String(win && win.location ? win.location.href : '?')
+        + ' rejected bridge state: ' + messageOf(error));
+    }
+  });
+}
+
+/**
+ * Build and render one window's chat UI into that window's shell body.
+ * Called from {@link mountPanelShellForWindow} (so late windows get a UI)
+ * and from startup step 11b (so early windows get one the moment the RPC
+ * layer exists). Idempotent per window.
+ *
+ * @param {object|null} win - target window.
+ * @returns {boolean} true when a UI now owns this window's body.
+ */
+function mountPanelUiForWindow(win) {
+  if (!win || !_panelShell || !_panelUiModule || !_panelClient) return false;
+  if (_panelUis.has(win)) return true;
+
+  var body;
+  try {
+    body = _panelShell.getBody(win);
+  } catch (error) {
+    logError(error);
+    return false;
+  }
+  if (!body) return false;
+
+  var locale = detectLocale();
+  var ui;
+  try {
+    ui = _panelUiModule.createPanelUi({
+      container: body,
+      document: win.document,
+      panelClient: _panelClient,
+      bridgeClient: _ctx ? _ctx.bridgeClient : null,
+      contextCollector: _contextCollector,
+      strings: _panelUiModule.stringsForLocale(locale),
+      locale: locale,
+      log: function (message) {
+        log(message);
+      },
+      getBridgeState: panelBridgeState,
+      now: function () {
+        return Date.now();
+      },
+      saveSessionId: writeSessionIdPref,
+      loadSessionId: readSessionIdPref,
+    });
+  } catch (error) {
+    // The panel keeps its placeholder; the tools are unaffected.
+    logError(error);
+    return false;
+  }
+
+  // Register first so a synchronous failure in render() is still torn down.
+  _panelUis.set(win, ui);
+  try {
+    ui.render();
+    log('chat panel UI mounted (locale ' + locale + ')');
+    return true;
+  } catch (error) {
+    _panelUis.delete(win);
+    try {
+      ui.dispose();
+    } catch (_disposeError) {
+      // best effort
+    }
+    logError(error);
+    return false;
+  }
+}
+
+/** Dispose one window's chat UI (listeners, timers, DOM). Never throws out. */
+function disposePanelUiForWindow(win) {
+  if (!win) return;
+  var ui = _panelUis.get(win);
+  if (!ui) return;
+  _panelUis.delete(win);
+  try {
+    ui.dispose();
+  } catch (error) {
+    logError(error);
+  }
+}
+
+/** Dispose every panel UI and the shared RPC/collector layer. */
+function teardownPanelRuntime() {
+  _panelUis.forEach(function (ui, win) {
+    try {
+      ui.dispose();
+    } catch (error) {
+      log('panel UI teardown failed for window '
+        + String(win && win.location ? win.location.href : '?') + ': ' + messageOf(error));
+    }
+  });
+  _panelUis.clear();
+
+  if (_panelClient) {
+    try {
+      // Rejects every pending rpc/respond and unsubscribes from bridge frames.
+      _panelClient.dispose();
+    } catch (error) {
+      logError(error);
+    }
+  }
+  _panelClient = null;
+  _contextCollector = null;
+}
+
 /**
  * Mount the menu into one window. Windows that arrive before the controller
  * exists are queued in `_windowsToMount` and flushed by startup().
@@ -920,6 +1195,9 @@ function mountPanelShellForWindow(win) {
     if (record) {
       _shellMountedWindows.add(win);
       applySavedPanelVisibility(win);
+      // Fill the body with the chat UI when the RPC layer already exists;
+      // startup step 11b mounts the UIs of windows that beat it here.
+      mountPanelUiForWindow(win);
       return true;
     }
   } catch (error) {
@@ -962,6 +1240,9 @@ function unmountPanelShellForWindow(win) {
   if (!win) return;
   _windowsToMount.delete(win);
   _shellMountedWindows.delete(win);
+  // Dispose the chat UI FIRST: it still has a live body to clean up, and
+  // its panel-client subscription must go before the shell removes the node.
+  disposePanelUiForWindow(win);
   try {
     if (_panelShell) _panelShell.unmount(win);
   } catch (error) {
@@ -1094,6 +1375,11 @@ async function _doShutdown() {
   _windowsToMount.clear();
   _menuController = null;
 
+  // 1a. Dispose every chat panel UI and the shared session-RPC client
+  //     (Task P8). This must run BEFORE the shell unmount: the UIs still
+  //     have live bodies to clean and pending rpcs to reject.
+  teardownPanelRuntime();
+
   // 1b. Unmount the assistant panel shell from every window (removes the
   //     splitter, panel, stylesheet and handlers) and drop the reference so
   //     any late toggle callback becomes an immediate no-op.
@@ -1171,6 +1457,7 @@ async function _doShutdown() {
   _ctx = null;
   _mainWindow = null;
   _discoveredWsUrl = undefined;
+  _panelUiModule = null;
   _startupPromise = null;
   _shutdownPromise = null;
   log('shutdown complete');
@@ -1186,7 +1473,13 @@ async function _doShutdown() {
  * @returns {Promise<void>}
  */
 async function uninstall(data, reason) {
-  var prefs = [PREF_TOKEN, PREF_LAST_CONFIG, PREF_ENABLED, PREF_PANEL_VISIBLE];
+  var prefs = [
+    PREF_TOKEN,
+    PREF_LAST_CONFIG,
+    PREF_ENABLED,
+    PREF_PANEL_VISIBLE,
+    PREF_SESSION_ID,
+  ];
   for (var i = 0; i < prefs.length; i++) {
     try {
       if (typeof Zotero !== 'undefined' && Zotero && Zotero.Prefs) {

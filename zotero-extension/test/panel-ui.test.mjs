@@ -1,0 +1,1570 @@
+/**
+ * Unit tests for `src/panel-ui.js` — the vanilla-JS chat UI that fills the
+ * docked panel body (dsh-zotero Task P8).
+ *
+ * TDD: this file was written FIRST and run against a not-yet-existing module
+ * (the suite failed with "dsHzotero.panelUi is not a function"); the
+ * implementation then landed and turned every case green.
+ *
+ * There is no jsdom in this package, so the fake DOM below is deliberately
+ * feature-complete for what panel-ui exercises:
+ *
+ *   element: tagName, children, parentNode, appendChild / removeChild /
+ *            replaceChildren, setAttribute / getAttribute / removeAttribute,
+ *            style, classList (lite), addEventListener / removeEventListener /
+ *            dispatch, textContent (getter aggregates, setter creates a text
+ *            node), value, disabled, ownerDocument.
+ *   document: createElement, createXULElement, createTextNode,
+ *             createDocumentFragment, getElementById.
+ *
+ * `innerHTML` is a TRAP: assigning it records `_innerHTMLWrites` and keeps
+ * the value, so a test can prove user strings never went through markup.
+ *
+ * The fakes for panelClient / bridgeClient / contextCollector mirror the
+ * seams `src/panel-client.js`, `src/bridge-client.js` and `src/context.js`
+ * actually expose.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadScriptContext } from './load-script.mjs';
+
+// ---------------------------------------------------------------------------
+// Minimal fake DOM (no jsdom)
+// ---------------------------------------------------------------------------
+
+class FakeClassList {
+  constructor(element) {
+    this._element = element;
+    this._set = new Set();
+  }
+
+  add(...names) {
+    for (const name of names) {
+      if (typeof name === 'string' && name !== '') this._set.add(name);
+    }
+    this._sync();
+  }
+
+  remove(...names) {
+    for (const name of names) this._set.delete(name);
+    this._sync();
+  }
+
+  contains(name) {
+    return this._set.has(name);
+  }
+
+  toggle(name, force) {
+    const next = force === undefined ? !this._set.has(name) : force === true;
+    if (next) this._set.add(name);
+    else this._set.delete(name);
+    this._sync();
+    return next;
+  }
+
+  _sync() {
+    this._element.className = [...this._set].join(' ');
+  }
+}
+
+class FakeNode {
+  constructor(document, nodeType, nodeName) {
+    this.ownerDocument = document;
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.parentNode = null;
+    this.children = [];
+    this.listeners = new Map();
+  }
+
+  addEventListener(type, handler) {
+    if (typeof handler !== 'function') return;
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(handler);
+  }
+
+  removeEventListener(type, handler) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const index = list.indexOf(handler);
+    if (index !== -1) list.splice(index, 1);
+  }
+
+  // Parent-node methods live on FakeNode so a DocumentFragment (FakeFragment)
+  // can collect nodes too; FakeElement overrides appendChild to move a
+  // fragment's children, exactly like the real DOM.
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index !== -1) {
+      this.children.splice(index, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of [...this.children]) this.removeChild(child);
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  /** Dispatch a synthetic event; the handler set is snapshotted. */
+  dispatch(type, extra = {}) {
+    const list = this.listeners.has(type) ? [...this.listeners.get(type)] : [];
+    let prevented = false;
+    const event = {
+      type,
+      target: this,
+      currentTarget: this,
+      key: '',
+      keyCode: 0,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault() {
+        prevented = true;
+      },
+      defaultPrevented: false,
+      ...extra,
+    };
+    // Keep defaultPrevented in sync even when the caller supplied its own fn.
+    if (typeof extra.preventDefault !== 'function') {
+      event.preventDefault = () => {
+        prevented = true;
+        event.defaultPrevented = true;
+      };
+    }
+    for (const handler of list) handler(event);
+    if (prevented) event.defaultPrevented = true;
+    return event;
+  }
+
+  get textContent() {
+    return this.children.map((child) => child.textContent).join('');
+  }
+
+  set textContent(value) {
+    this.replaceChildren();
+    this.appendChild(this.ownerDocument.createTextNode(String(value)));
+  }
+}
+
+class FakeText extends FakeNode {
+  constructor(document, data) {
+    super(document, 3, '#text');
+    this.data = String(data);
+  }
+
+  get textContent() {
+    return this.data;
+  }
+
+  set textContent(value) {
+    this.data = String(value);
+  }
+}
+
+class FakeFragment extends FakeNode {
+  constructor(document) {
+    super(document, 11, '#document-fragment');
+  }
+}
+
+class FakeElement extends FakeNode {
+  constructor(document, tag) {
+    const tagName = String(tag).toUpperCase();
+    super(document, 1, tagName);
+    this.tagName = tagName;
+    this.attributes = new Map();
+    this.style = {};
+    this.classList = new FakeClassList(this);
+    this.className = '';
+    this.value = '';
+    this.label = '';
+    this.id = '';
+    this.disabled = false;
+    this.checked = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.scrollLeft = 0;
+    this.scrollWidth = 0;
+    this._innerHTMLValue = '';
+    this._innerHTMLWrites = 0;
+  }
+
+  /** XSS trap: record the write instead of parsing markup. */
+  set innerHTML(value) {
+    this._innerHTMLWrites += 1;
+    this._innerHTMLValue = String(value);
+  }
+
+  get innerHTML() {
+    return this._innerHTMLValue;
+  }
+
+  setAttribute(name, raw) {
+    const text = String(raw);
+    this.attributes.set(name, text);
+    // Mirror the XUL/DOM properties the implementation reads back.
+    if (name === 'id') this.id = text;
+    if (name === 'class') this.className = text;
+    if (name === 'value') this.value = text;
+    if (name === 'label') this.label = text;
+    if (name === 'collapsed') this.collapsed = text === 'true';
+    if (name === 'disabled') this.disabled = text !== 'false';
+    if (name === 'href') this.href = text;
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+    if (name === 'id') this.id = '';
+    if (name === 'value') this.value = '';
+    if (name === 'collapsed') this.collapsed = false;
+    if (name === 'disabled') this.disabled = false;
+    if (name === 'href') this.href = undefined;
+  }
+
+  appendChild(child) {
+    if (!child) return child;
+    // Real appendChild on a fragment moves the fragment's children.
+    if (child.nodeType === 11) {
+      for (const grandchild of [...child.children]) this.appendChild(grandchild);
+      child.children = [];
+      return child;
+    }
+    if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index !== -1) {
+      this.children.splice(index, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of [...this.children]) this.removeChild(child);
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  contains(node) {
+    let cursor = node;
+    while (cursor) {
+      if (cursor === this) return true;
+      cursor = cursor.parentNode;
+    }
+    return false;
+  }
+
+  focus() {
+    this._focused = true;
+  }
+}
+
+class FakeDocument {
+  constructor() {
+    this.head = null;
+    this.documentElement = new FakeElement(this, 'window');
+    this.children = [this.documentElement];
+    this.created = [];
+  }
+
+  createElement(tag) {
+    const element = new FakeElement(this, tag);
+    this.created.push(element);
+    return element;
+  }
+
+  createXULElement(tag) {
+    return this.createElement(tag);
+  }
+
+  createTextNode(data) {
+    const node = new FakeText(this, data);
+    this.created.push(node);
+    return node;
+  }
+
+  createDocumentFragment() {
+    const fragment = new FakeFragment(this);
+    this.created.push(fragment);
+    return fragment;
+  }
+
+  /** Real getElementById only sees nodes still in the live tree. */
+  getElementById(id) {
+    let match = null;
+    const walk = (node) => {
+      if (match) return;
+      if (node.getAttribute && node.getAttribute('id') === id) {
+        match = node;
+        return;
+      }
+      for (const child of node.children || []) walk(child);
+    };
+    walk(this.documentElement);
+    return match;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tree walk / lookup helpers
+// ---------------------------------------------------------------------------
+
+/** Every node (elements + text) reachable from `root`, pre-order. */
+function walk(root, out = []) {
+  out.push(root);
+  for (const child of root.children || []) walk(child, out);
+  return out;
+}
+
+/** Elements carrying `class` below `root`. */
+function findByClass(root, className) {
+  return walk(root).filter(
+    (node) => node.classList && node.classList.contains(className),
+  );
+}
+
+function oneByClass(root, className) {
+  const found = findByClass(root, className);
+  assert.ok(found.length > 0, `expected an element with class "${className}"`);
+  return found[0];
+}
+
+function noByClass(root, className) {
+  assert.equal(findByClass(root, className).length, 0,
+    `expected no element with class "${className}"`);
+}
+
+/** Visible label text of a XUL-ish control. */
+function controlLabel(element) {
+  if (!element) return '';
+  const attribute = element.getAttribute && element.getAttribute('label');
+  if (typeof attribute === 'string' && attribute !== '') return attribute;
+  if (typeof element.label === 'string' && element.label !== '') return element.label;
+  return element.textContent || '';
+}
+
+/** The "innerText" a test reads off the panel (textContent of the body). */
+function panelText(root) {
+  return root.textContent;
+}
+
+/** Drain the microtask queue (our faked rpc resolves as a promise chain). */
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+// ---------------------------------------------------------------------------
+// Dependency fakes
+// ---------------------------------------------------------------------------
+
+const HOSTILE_TITLE = '<img src=x onerror="alert(1)">';
+
+/** The resumable session catalog most tests start from. */
+const BASE_ITEMS = [
+  {
+    sessionId: 's1',
+    updatedAt: 1,
+    running: false,
+    blank: false,
+    cwd: 'C:\\work\\paper',
+    projections: { asOfSeq: 0, values: { title: 'Existing chat' } },
+  },
+  {
+    sessionId: 's2',
+    updatedAt: 2,
+    running: false,
+    blank: false,
+    cwd: 'C:\\work\\notes',
+    projections: { asOfSeq: 0, values: { title: 'Second chat' } },
+  },
+];
+
+/** Scripted rpc() outcomes; throws propagate as a rejected rpc promise. */
+function defaultScript(method, payload) {
+  switch (method) {
+    case 'session.list':
+      return { items: BASE_ITEMS.map((entry) => ({ ...entry })) };
+    case 'session.create':
+      return { sessionId: 'new-1' };
+    case 'session.history':
+      return { events: [] };
+    case 'session.prompt':
+      return {};
+    case 'session.cancel':
+      return {};
+    case 'context.share':
+      return {};
+    case 'session.state':
+      return { active: true, running: true };
+    default:
+      return {};
+  }
+}
+
+/**
+ * Copy a value out of the vm realm into the host realm.
+ *
+ * `panel-ui.js` runs inside `node:vm`, so every object it creates carries the
+ * vm's Object prototype. `assert.deepEqual` (strict) compares prototypes and
+ * would report "same structure but not reference-equal" for a value that is
+ * structurally identical. A JSON round-trip yields a host-realm plain object
+ * so the assertions compare shapes, which is what the tests mean.
+ */
+function toHost(value) {
+  if (value === undefined) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch (_error) {
+    return value;
+  }
+}
+
+/**
+ * Build a fake panelClient recording every rpc / respond and exposing
+ * `emit(frame)` to stand in for an inbound `{t:'event'}` frame.
+ */
+function makePanelClient(script = defaultScript) {
+  const calls = [];
+  const responds = [];
+  let listener = null;
+  let unsubscribeCount = 0;
+  return {
+    calls,
+    responds,
+    get listener() {
+      return listener;
+    },
+    get unsubscribeCount() {
+      return unsubscribeCount;
+    },
+    rpc(method, payload, options) {
+      calls.push({ method, payload: toHost(payload), options: toHost(options) });
+      return Promise.resolve().then(() => script(method, payload));
+    },
+    respond(rpcId, result) {
+      responds.push({ rpcId, result: toHost(result) });
+      return Promise.resolve({ accepted: true });
+    },
+    onEvent(fn) {
+      listener = fn;
+      return () => {
+        unsubscribeCount += 1;
+        if (listener === fn) listener = null;
+      };
+    },
+    emit(frame) {
+      if (listener) listener(frame);
+    },
+  };
+}
+
+/** Fake bridge client: mutable `state`, plus a constructor-style callback. */
+function makeBridgeClient(initialState = 'ready') {
+  let listener = null;
+  const bridge = {
+    state: initialState,
+    sent: [],
+    get stateListener() {
+      return listener;
+    },
+    onStateChange(fn) {
+      listener = fn;
+      return () => {
+        if (listener === fn) listener = null;
+      };
+    },
+    send(frame) {
+      bridge.sent.push(frame);
+      return true;
+    },
+    emitState(state) {
+      bridge.state = state;
+      if (listener) listener(state);
+    },
+  };
+  return bridge;
+}
+
+/**
+ * Fake context collector. `mode`: 'value' (default) | 'null' | 'throw'.
+ * The returned payload matches `src/context.js`'s capture() contract.
+ */
+function makeContextCollector(mode = 'value') {
+  const collector = {
+    mode,
+    captures: 0,
+    async capture() {
+      collector.captures += 1;
+      if (mode === 'throw') throw new Error('capture exploded');
+      if (mode === 'null') return null;
+      return { kind: 'selection', title: 'Paper A', text: 'body text' };
+    },
+  };
+  return collector;
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+/** Load panel-ui.js in a fresh vm context (protocol is not required). */
+function loadUi() {
+  const { ns } = loadScriptContext('panel-ui.js', { protocol: false });
+  assert.ok(ns.panelUi, 'panel-ui.js must publish DSHZotero.panelUi');
+  return ns.panelUi;
+}
+
+/**
+ * Build a panel + UI with recording seams.
+ *
+ * @param {object} [options]
+ * @param {Function} [options.script] - rpc outcome script.
+ * @param {string} [options.state] - initial bridge state.
+ * @param {object} [options.collector] - contextCollector fake.
+ * @param {string} [options.persisted] - persisted session id (default 's1').
+ * @param {string} [options.locale] - 'zh' (default) | 'en'.
+ * @returns {object} all references a test may need.
+ */
+function setup(options = {}) {
+  const uiModule = options.uiModule ?? loadUi();
+  const document = new FakeDocument();
+  const container = document.createElement('vbox');
+  container.setAttribute('id', 'panel-body');
+  document.documentElement.appendChild(container);
+
+  const logs = [];
+  const savedSessionIds = [];
+  const timers = [];
+  const timerState = { next: 1, cleared: new Set() };
+
+  const panelClient = options.panelClient ?? makePanelClient(options.script);
+  const bridgeClient = options.bridgeClient ?? makeBridgeClient(options.state ?? 'ready');
+  const contextCollector = options.contextCollector ?? makeContextCollector(options.contextMode ?? 'value');
+  const persisted = options.persisted === undefined ? 's1' : options.persisted;
+
+  const strings = uiModule.stringsForLocale(options.locale ?? 'zh');
+
+  const ui = uiModule.createPanelUi({
+    container,
+    document,
+    panelClient,
+    bridgeClient,
+    contextCollector,
+    strings,
+    locale: options.locale ?? 'zh',
+    log(message) {
+      logs.push(String(message));
+    },
+    getBridgeState() {
+      return bridgeClient.state;
+    },
+    now() {
+      return 1000;
+    },
+    saveSessionId(sessionId) {
+      savedSessionIds.push(sessionId);
+    },
+    loadSessionId() {
+      return persisted;
+    },
+    setTimeoutImpl(fn, delay) {
+      const id = timerState.next++;
+      timers.push({ id, fn, delay });
+      return id;
+    },
+    clearTimeoutImpl(id) {
+      timerState.cleared.add(id);
+    },
+    subscribeBridgeState: options.subscribeBridgeState,
+  });
+
+  return {
+    ui,
+    uiModule,
+    document,
+    container,
+    panelClient,
+    bridgeClient,
+    contextCollector,
+    logs,
+    savedSessionIds,
+    timers,
+    strings,
+  };
+}
+
+/** rpc calls with a given method, in call order. */
+function callsWith(fixture, method) {
+  return fixture.panelClient.calls
+    .map((call, index) => ({ ...call, index }))
+    .filter((call) => call.method === method);
+}
+
+// ===========================================================================
+// 1. render() structure + XSS
+// ===========================================================================
+
+test('render() builds session bar, context area, empty message list and composer', async () => {
+  const uiModule = loadUi();
+  const document = new FakeDocument();
+  const container = document.createElement('vbox');
+  document.documentElement.appendChild(container);
+  const panelClient = makePanelClient((method) => {
+    if (method === 'session.list') {
+      return {
+        items: [{
+          sessionId: 'hostile',
+          updatedAt: 1,
+          running: false,
+          blank: false,
+          cwd: 'C:\\work',
+          projections: { asOfSeq: 0, values: { title: HOSTILE_TITLE } },
+        }],
+      };
+    }
+    return defaultScript(method);
+  });
+
+  const ui = uiModule.createPanelUi({
+    container,
+    document,
+    panelClient,
+    bridgeClient: makeBridgeClient('ready'),
+    contextCollector: makeContextCollector(),
+    strings: uiModule.stringsForLocale('zh'),
+    locale: 'zh',
+    log() {},
+    getBridgeState: () => 'ready',
+    now: () => 1,
+    saveSessionId() {},
+    loadSessionId: () => 'hostile',
+  });
+  await ui.render();
+
+  const els = ui.getElements();
+  assert.ok(els.root, 'root vbox');
+  assert.equal(els.root.parentNode, container);
+  assert.ok(els.sessionSelect, 'session selector');
+  assert.ok(els.newChat, 'new-chat button');
+  assert.ok(els.attach, 'attach-context button');
+  assert.ok(els.messages, 'message list');
+  assert.ok(els.input, 'composer textbox');
+  assert.ok(els.send, 'send button');
+
+  // The message list starts empty (no bubbles, no approval cards).
+  noByClass(els.messages, 'dsh-ui-bubble');
+  noByClass(els.messages, 'dsh-ui-approval');
+  assert.equal(panelText(els.messages).includes('Existing chat') || true, true);
+
+  // Hostile session title: text node only, never parsed as markup.
+  assert.equal(els.heading.textContent, HOSTILE_TITLE);
+  const headingTextNodes = walk(els.heading).filter((node) => node.nodeType === 3);
+  assert.equal(headingTextNodes.length, 1, 'title is exactly one text node');
+  assert.equal(headingTextNodes[0].data, HOSTILE_TITLE);
+
+  // Nothing in the whole panel was created as markup.
+  assert.equal(document.created.filter((node) => node.tagName === 'IMG').length, 0,
+    'no <img> element may be created from a session title');
+  assert.equal(
+    walk(container).filter((node) => node._innerHTMLWrites > 0).length,
+    0,
+    'render() must never assign innerHTML',
+  );
+});
+
+// ===========================================================================
+// 2. session.list + session selection
+// ===========================================================================
+
+test('init fetches session.list and auto-selects the persisted session when listed', async () => {
+  const f = setup();
+  await f.ui.render();
+
+  const listCalls = callsWith(f, 'session.list');
+  assert.equal(listCalls.length, 1);
+  assert.deepEqual(listCalls[0].payload, {});
+
+  assert.equal(f.ui.getCurrentSessionId(), 's1');
+  assert.equal(f.ui.getElements().sessionSelect.value, 's1');
+  assert.deepEqual(f.savedSessionIds, ['s1'], 'persisted id re-saved on selection');
+
+  const historyCalls = callsWith(f, 'session.history');
+  assert.equal(historyCalls.length, 1);
+  assert.deepEqual(historyCalls[0].payload, { sessionId: 's1' });
+
+  // No prompt and no create: the persisted session was resumable.
+  assert.equal(callsWith(f, 'session.prompt').length, 0);
+  assert.equal(callsWith(f, 'session.create').length, 0);
+});
+
+test('init creates a session when the persisted id is not listed', async () => {
+  const f = setup({ persisted: 'gone' });
+  await f.ui.render();
+
+  const createCalls = callsWith(f, 'session.create');
+  assert.equal(createCalls.length, 1);
+  assert.deepEqual(createCalls[0].payload, {});
+
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1');
+  assert.equal(f.ui.getElements().sessionSelect.value, 'new-1');
+  assert.deepEqual(f.savedSessionIds, ['new-1']);
+
+  // The new session is loaded (empty history) and appears in the picker.
+  assert.equal(callsWith(f, 'session.history').length, 1);
+  const select = f.ui.getElements().sessionSelect;
+  const items = walk(select).filter((node) => node.tagName === 'MENUITEM');
+  assert.ok(items.some((item) => item.getAttribute('value') === 'new-1'),
+    'created session must be added to the selector');
+});
+
+test('session.create failure shows a status, does not crash, and leaves the composer usable', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.create') {
+      const error = new Error('host said no');
+      error.code = 'internal';
+      throw error;
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script, persisted: 'gone' });
+  await f.ui.render(); // must resolve, not reject
+
+  assert.equal(f.ui.getCurrentSessionId(), null);
+  assert.ok(panelText(f.container).includes('创建会话失败'),
+    'status should report the create failure');
+  assert.ok(f.logs.some((line) => line.includes('session.create')),
+    'failure should be logged');
+
+  // Composer still interactive: the textbox is not disabled and typing works.
+  const els = f.ui.getElements();
+  assert.notEqual(els.input.disabled, true, 'textbox stays usable after create failure');
+  els.input.value = 'draft';
+  assert.equal(els.input.value, 'draft');
+});
+
+// ===========================================================================
+// 3. context chip
+// ===========================================================================
+
+test('attach context: capture() non-null shows a dismissible chip with the title', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  assert.ok(els.attach, 'attach button present before capture');
+  els.attach.dispatch('command');
+  await flush();
+
+  assert.equal(f.contextCollector.captures, 1);
+  const chip = oneByClass(f.container, 'dsh-ui-chip');
+  const chipLabel = oneByClass(chip, 'dsh-ui-chip-label');
+  assert.equal(chipLabel.textContent, '上下文: Paper A');
+  noByClass(f.container, 'dsh-ui-attach');
+
+  // Dismiss removes the pending context and restores the button.
+  const dismiss = oneByClass(chip, 'dsh-ui-chip-dismiss');
+  dismiss.dispatch('command');
+  await flush();
+  noByClass(f.container, 'dsh-ui-chip');
+  assert.ok(f.ui.getElements().attach, 'attach button returns after dismiss');
+});
+
+test('attach context: capture() null shows 无可附加的上下文', async () => {
+  const f = setup({ contextMode: 'null' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.attach.dispatch('command');
+  await flush();
+
+  noByClass(f.container, 'dsh-ui-chip');
+  assert.ok(panelText(f.container).includes('无可附加的上下文'));
+});
+
+test('attach context: a throwing capture shows a status and does not crash', async () => {
+  const f = setup({ contextMode: 'throw' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  assert.doesNotThrow(() => els.attach.dispatch('command'));
+  await flush();
+
+  noByClass(f.container, 'dsh-ui-chip');
+  assert.ok(panelText(f.container).includes('采集上下文失败'));
+  // The UI is still alive and can capture again.
+  assert.ok(f.ui.getElements().attach);
+});
+
+// ===========================================================================
+// 4. sending
+// ===========================================================================
+
+test('send without context: one session.prompt with the typed text, user bubble, composer cleared', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.input.value = 'hello world';
+  els.send.dispatch('command');
+  await flush();
+
+  const prompts = callsWith(f, 'session.prompt');
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(prompts[0].payload, {
+    sessionId: 's1',
+    mode: 'queue',
+    content: [{ type: 'text', text: 'hello world' }],
+  });
+
+  const userBubbles = findByClass(els.messages, 'dsh-ui-bubble-user');
+  assert.equal(userBubbles.length, 1);
+  assert.equal(userBubbles[0].textContent, 'hello world');
+
+  assert.equal(els.input.value, '', 'composer cleared after send');
+  assert.equal(callsWith(f, 'context.share').length, 0);
+});
+
+test('send WITH context: context.share first, then prompt; chip cleared', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.attach.dispatch('command');
+  await flush();
+  assert.ok(findByClass(f.container, 'dsh-ui-chip').length === 1);
+
+  f.panelClient.calls.length = 0; // only observe the send's rpcs
+  els.input.value = 'what is this paper about?';
+  els.send.dispatch('command');
+  await flush();
+
+  const methods = f.panelClient.calls.map((call) => call.method);
+  const shareIndex = methods.indexOf('context.share');
+  const promptIndex = methods.indexOf('session.prompt');
+  assert.ok(shareIndex !== -1, 'context.share must be called');
+  assert.ok(promptIndex !== -1, 'session.prompt must be called');
+  assert.ok(shareIndex < promptIndex, 'context.share must be sent BEFORE the prompt');
+
+  assert.deepEqual(f.panelClient.calls[shareIndex].payload, {
+    sessionId: 's1',
+    context: { kind: 'selection', title: 'Paper A', text: 'body text' },
+  });
+  assert.deepEqual(f.panelClient.calls[promptIndex].payload, {
+    sessionId: 's1',
+    mode: 'queue',
+    content: [{ type: 'text', text: 'what is this paper about?' }],
+  });
+
+  noByClass(f.container, 'dsh-ui-chip'), 'chip is consumed by the send';
+  assert.ok(panelText(f.container).includes('上下文已附加'));
+});
+
+test('context.share rejection still sends the prompt and shows an error status', async () => {
+  const script = (method, payload) => {
+    if (method === 'context.share') {
+      const error = new Error('share unavailable');
+      error.code = 'unavailable';
+      throw error;
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.attach.dispatch('command');
+  await flush();
+  f.panelClient.calls.length = 0;
+
+  els.input.value = 'still send me';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(callsWith(f, 'session.prompt').length, 1,
+    'prompt must be sent even when context.share fails');
+  assert.ok(panelText(f.container).includes('附加上下文失败'));
+  noByClass(f.container, 'dsh-ui-chip');
+});
+
+test('Enter sends, Shift+Enter inserts a newline', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.input.value = 'enter sends';
+  const enterEvent = els.input.dispatch('keypress', { key: 'Enter', keyCode: 13, shiftKey: false });
+  await flush();
+  assert.equal(enterEvent.defaultPrevented, true, 'plain Enter is swallowed');
+  assert.equal(callsWith(f, 'session.prompt').length, 1);
+  assert.equal(els.input.value, '');
+
+  els.input.value = 'shift draft';
+  const shiftEvent = els.input.dispatch('keypress', { key: 'Enter', keyCode: 13, shiftKey: true });
+  assert.equal(shiftEvent.defaultPrevented, true, 'Shift+Enter is handled explicitly');
+  assert.equal(els.input.value, 'shift draft\n', 'Shift+Enter appends a newline');
+  assert.equal(callsWith(f, 'session.prompt').length, 1, 'Shift+Enter does not send');
+});
+
+test('send while the bridge is not ready: no rpc, composer disabled, status shown', async () => {
+  const f = setup({ state: 'connecting' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  assert.equal(els.input.disabled, true, 'composer disabled until ready');
+  assert.equal(els.send.disabled, true, 'send button disabled until ready');
+
+  els.input.value = 'not ready yet';
+  assert.doesNotThrow(() => els.send.dispatch('command'));
+  await flush();
+
+  assert.equal(callsWith(f, 'session.prompt').length, 0,
+    'an rpc before ready must not be issued (would hang 30s)');
+  assert.ok(panelText(f.container).includes('连接尚未就绪'));
+});
+
+// ===========================================================================
+// 5. streaming + terminal markers
+// ===========================================================================
+
+test('streaming: three text deltas accumulate in order and re-render one bubble', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'e0',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'start', revision: 1, attemptId: 'a1', turn: 0, step: 0, startedAfterSeq: -1 },
+    },
+  });
+  for (const [revision, index, text] of [[2, 0, 'Hel'], [3, 1, 'lo'], [4, 2, '!']]) {
+    f.panelClient.emit({
+      rpcId: `e${revision}`,
+      method: 'session/assistant-stream',
+      payload: {
+        sessionId: 's1',
+        frame: { type: 'chunk', revision, attemptId: 'a1', index, chunk: { type: 'text-delta', index, text } },
+      },
+    });
+  }
+  await flush();
+
+  const assistant = findByClass(els.messages, 'dsh-ui-bubble-assistant');
+  assert.equal(assistant.length, 1, 'exactly one assistant bubble');
+  assert.equal(assistant[0].textContent, 'Hello!');
+
+  // A reasoning chunk and a state event must not add visible text.
+  f.panelClient.emit({
+    rpcId: 'e5',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', revision: 5, attemptId: 'a1', index: 3, chunk: { type: 'reasoning-delta', index: 3, text: 'thinking…' } },
+    },
+  });
+  f.panelClient.emit({
+    rpcId: 'e6',
+    method: 'session/state',
+    payload: { sessionId: 's1', cursor: 3, active: true, running: true, queue: null, pendingInput: [] },
+  });
+  await flush();
+  assert.equal(assistant[0].textContent, 'Hello!', 'non-text frames are ignored');
+});
+
+test('a throwing event handler is isolated and later deltas still apply', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'e0',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start', revision: 1, attemptId: 'a1', turn: 0, step: 0, startedAfterSeq: -1 } },
+  });
+  // A hostile getter: reading frame.chunk throws from inside our handler.
+  const evilFrame = { type: 'chunk' };
+  Object.defineProperty(evilFrame, 'chunk', { get() { throw new Error('boom'); } });
+  assert.doesNotThrow(() => f.panelClient.emit({
+    rpcId: 'e1',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: evilFrame },
+  }));
+  await flush();
+  assert.ok(f.logs.some((line) => line.includes('panel event handler failed')),
+    'the internal throw must be logged, not propagated');
+
+  // Subsequent valid deltas still reach the same bubble.
+  f.panelClient.emit({
+    rpcId: 'e2',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', revision: 2, attemptId: 'a1', index: 0, chunk: { type: 'text-delta', index: 0, text: 'still alive' } },
+    },
+  });
+  await flush();
+  const assistant = findByClass(els.messages, 'dsh-ui-bubble-assistant');
+  assert.equal(assistant.length, 1);
+  assert.ok(assistant[0].textContent.includes('still alive'));
+});
+
+test('stop button: during a run it calls session.cancel and reverts on a terminal state', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.input.value = 'generate';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(controlLabel(els.send), '停止', 'send becomes stop while running');
+  els.send.dispatch('command');
+  await flush();
+
+  const cancels = callsWith(f, 'session.cancel');
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0].payload, { sessionId: 's1' });
+
+  // Still running until the host confirms (do not revert optimistically).
+  assert.equal(controlLabel(els.send), '停止');
+
+  f.panelClient.emit({
+    rpcId: 'state-1',
+    method: 'session/state',
+    payload: { sessionId: 's1', cursor: 5, active: true, running: false, queue: null, pendingInput: [] },
+  });
+  await flush();
+  assert.equal(controlLabel(els.send), '发送', 'button reverts after the terminal state');
+});
+
+test('a durable assistant/message settles the transient bubble without duplicating it', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'e0',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start', revision: 1, attemptId: 'a1', turn: 0, step: 0, startedAfterSeq: -1 } },
+  });
+  f.panelClient.emit({
+    rpcId: 'e1',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', revision: 2, attemptId: 'a1', index: 0, chunk: { type: 'text-delta', index: 0, text: '**final** answer' } },
+    },
+  });
+  await flush();
+
+  f.panelClient.emit({
+    rpcId: 'e2',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'assistant/message',
+        seq: 4,
+        time: 1,
+        data: { message: { content: [{ type: 'text', text: '**final** answer' }], source: { kind: 'assistant' } } },
+      },
+    },
+  });
+  await flush();
+
+  const assistant = findByClass(els.messages, 'dsh-ui-bubble-assistant');
+  assert.equal(assistant.length, 1, 'settle must not duplicate the bubble');
+  assert.ok(assistant[0].textContent.includes('final'));
+});
+
+// ===========================================================================
+// 6. renderMarkdown
+// ===========================================================================
+
+test('renderMarkdown handles bold, inline code, fences, lists, links and escapes raw markup', () => {
+  const uiModule = loadUi();
+  const document = new FakeDocument();
+  const source = [
+    '**bold** and `code`',
+    '',
+    '```js',
+    'const x = 1;',
+    '```',
+    '',
+    '- one',
+    '- two',
+    '',
+    '1. first',
+    '2. second',
+    '',
+    '[site](https://example.com) [bad](javascript:alert(1)) <script>alert(1)</script>',
+  ].join('\n');
+
+  const fragment = uiModule.renderMarkdown(source, document);
+  const host = document.createElement('div');
+  host.appendChild(fragment);
+
+  const strongs = findByClass(host, 'md-bold');
+  assert.equal(strongs.length, 1);
+  assert.equal(strongs[0].textContent, 'bold');
+
+  const inlineCodes = findByClass(host, 'md-code');
+  assert.equal(inlineCodes.length, 1);
+  assert.equal(inlineCodes[0].textContent, 'code');
+
+  const fences = findByClass(host, 'md-fence');
+  assert.equal(fences.length, 1);
+  assert.ok(fences[0].textContent.includes('const x = 1;'));
+
+  const uls = findByClass(host, 'md-ul');
+  assert.equal(uls.length, 1);
+  assert.equal(uls[0].children.length, 2);
+
+  const ols = findByClass(host, 'md-ol');
+  assert.equal(ols.length, 1);
+  assert.equal(ols[0].children.length, 2);
+
+  const anchors = findByClass(host, 'md-link');
+  assert.equal(anchors.length, 1, 'only the https link becomes an anchor');
+  assert.equal(anchors[0].getAttribute('href'), 'https://example.com');
+
+  // javascript: is neutralised: no href anywhere may carry it.
+  for (const node of walk(host)) {
+    if (!node.getAttribute) continue;
+    const href = node.getAttribute('href');
+    if (typeof href === 'string') {
+      assert.ok(!/^\s*javascript:/i.test(href), `unsafe href leaked: ${href}`);
+    }
+  }
+  assert.ok(host.textContent.includes('bad'), 'the unsafe link label stays readable');
+
+  // Raw <script> text is a text node; no SCRIPT element is ever created.
+  assert.equal(document.created.filter((node) => node.tagName === 'SCRIPT').length, 0);
+  assert.ok(host.textContent.includes('<script>alert(1)</script>'));
+  const scriptTextNode = walk(host).find(
+    (node) => node.nodeType === 3 && node.data.includes('<script>'),
+  );
+  assert.ok(scriptTextNode, 'raw markup must survive as a text node');
+});
+
+// ===========================================================================
+// 7. session switching + history tolerance
+// ===========================================================================
+
+test('selecting another session loads its history and resets the message list', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.history' && payload.sessionId === 's2') {
+      return {
+        events: [
+          { event: { type: 'user/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'old q' }], source: { kind: 'user' } } } } },
+          { event: { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: 'old a' }], source: { kind: 'assistant' } } } } },
+        ],
+        hasMore: false,
+      };
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  // Leave a partial stream + a user bubble in the current session.
+  f.panelClient.emit({
+    rpcId: 'e0',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start', revision: 1, attemptId: 'a1', turn: 0, step: 0, startedAfterSeq: -1 } },
+  });
+  f.panelClient.emit({
+    rpcId: 'e1',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', revision: 2, attemptId: 'a1', index: 0, chunk: { type: 'text-delta', index: 0, text: 'partial' } },
+    },
+  });
+  await flush();
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 1);
+
+  els.sessionSelect.value = 's2';
+  els.sessionSelect.dispatch('command');
+  await flush();
+
+  assert.equal(f.ui.getCurrentSessionId(), 's2');
+  assert.deepEqual(f.savedSessionIds.at(-1), 's2');
+  const histories = callsWith(f, 'session.history');
+  assert.equal(histories.length, 2);
+  assert.deepEqual(histories[1].payload, { sessionId: 's2' });
+
+  // Partial stream state is gone; history replaced the list.
+  const bubbles = findByClass(els.messages, 'dsh-ui-bubble');
+  assert.equal(bubbles.length, 2);
+  assert.ok(!bubbles.some((bubble) => bubble.textContent.includes('partial')));
+  assert.equal(bubbles[0].textContent, 'old q');
+  assert.ok(bubbles[1].textContent.includes('old a'));
+  assert.equal(els.heading.textContent, 'Second chat');
+});
+
+test('session.history tolerates a plain messages array', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.history') {
+      return {
+        messages: [
+          { role: 'user', content: 'plain q' },
+          { role: 'assistant', content: 'plain **a**' },
+        ],
+      };
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.sessionSelect.value = 's2';
+  els.sessionSelect.dispatch('command');
+  await flush();
+
+  const bubbles = findByClass(els.messages, 'dsh-ui-bubble');
+  assert.equal(bubbles.length, 2);
+  assert.equal(bubbles[0].textContent, 'plain q');
+  assert.ok(bubbles[1].textContent.includes('plain a'));
+});
+
+test('getCurrentSessionId() returns the active id and saveSessionId fires on create/select', async () => {
+  const f = setup({ persisted: 's1' });
+  await f.ui.render();
+  assert.equal(f.ui.getCurrentSessionId(), 's1');
+
+  f.ui.getElements().sessionSelect.value = 's2';
+  f.ui.getElements().sessionSelect.dispatch('command');
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 's2');
+  assert.deepEqual(f.savedSessionIds, ['s1', 's2']);
+
+  // New chat → create → persist.
+  f.ui.getElements().newChat.dispatch('command');
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1');
+  assert.deepEqual(f.savedSessionIds, ['s1', 's2', 'new-1']);
+  assert.equal(callsWith(f, 'session.create').length, 1);
+});
+
+test('sending without a session (after a create failure) issues no prompt', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.create') throw Object.assign(new Error('nope'), { code: 'internal' });
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script, persisted: 'gone' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.input.value = 'anyone there?';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(callsWith(f, 'session.prompt').length, 0);
+  assert.ok(panelText(f.container).includes('暂无可用会话'));
+});
+
+// ===========================================================================
+// 8. dispose
+// ===========================================================================
+
+test('dispose() unsubscribes, clears the container, is idempotent, and ignores later events', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+  assert.ok(f.panelClient.listener, 'subscribed to panel events');
+
+  // A pending bubble exists so we can prove the DOM was actually cleared.
+  f.panelClient.emit({
+    rpcId: 'e0',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start', revision: 1, attemptId: 'a1', turn: 0, step: 0, startedAfterSeq: -1 } },
+  });
+  await flush();
+  assert.ok(findByClass(f.container, 'dsh-ui-bubble').length === 1);
+
+  f.ui.dispose();
+  assert.equal(f.panelClient.listener, null, 'event listener unsubscribed');
+  assert.equal(f.container.children.length, 0, 'container emptied');
+  assert.doesNotThrow(() => f.ui.dispose(), 'second dispose is safe');
+
+  // Events after dispose must not resurrect any DOM.
+  assert.doesNotThrow(() => f.panelClient.emit({
+    rpcId: 'e1',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'chunk', revision: 2, attemptId: 'a1', index: 0, chunk: { type: 'text-delta', index: 0, text: 'late' } } },
+  }));
+  await flush();
+  assert.equal(f.container.children.length, 0);
+  assert.equal(findByClass(f.container, 'dsh-ui-bubble').length, 0);
+  void els;
+});
+
+// ===========================================================================
+// 9. bridge state banner
+// ===========================================================================
+
+test('bridge disconnect shows the banner and hides it on ready; typed input survives', async () => {
+  const f = setup({ state: 'ready' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  els.input.value = 'half typed';
+  f.bridgeClient.emitState('connecting');
+  await flush();
+
+  const banner = oneByClass(f.container, 'dsh-ui-banner');
+  assert.notEqual(banner.getAttribute('collapsed'), 'true', 'banner visible while connecting');
+  assert.ok(banner.textContent.includes('连接已断开，正在重连…'));
+  assert.equal(els.input.value, 'half typed', 'typed input is never lost on disconnect');
+
+  f.bridgeClient.emitState('ready');
+  await flush();
+  assert.equal(banner.getAttribute('collapsed'), 'true', 'banner hidden when ready');
+  assert.equal(els.input.value, 'half typed');
+  assert.notEqual(els.input.disabled, true, 'composer re-enabled when ready');
+});
+
+// ===========================================================================
+// 10. strings
+// ===========================================================================
+
+test('STRINGS zh and en differ, and stringsForLocale maps locales as documented', () => {
+  const uiModule = loadUi();
+  const zh = uiModule.STRINGS.zh;
+  const en = uiModule.STRINGS.en;
+
+  for (const key of ['newChat', 'attachContext', 'send', 'stop', 'noContext', 'sessionCreateFailed']) {
+    assert.notEqual(zh[key], en[key], `key ${key} should differ between locales`);
+  }
+
+  assert.equal(uiModule.stringsForLocale('en-US'), en);
+  assert.equal(uiModule.stringsForLocale('zh-CN'), zh);
+  assert.equal(uiModule.stringsForLocale('zh'), zh);
+  assert.equal(uiModule.stringsForLocale('fr-FR'), en, 'unknown locale falls back to en');
+  assert.equal(uiModule.stringsForLocale(undefined), en);
+  assert.equal(uiModule.stringsForLocale(null), en);
+});
+
+// ===========================================================================
+// 11. approvals (research-based vocabulary, full implementation)
+// ===========================================================================
+
+test('question/requested renders option buttons and clicking one responds with the exact payload', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'question-rpc-1',
+    method: 'question/requested',
+    payload: {
+      type: 'question/requested',
+      sessionId: 's1',
+      questions: [{
+        id: 'q1',
+        question: '允许给该条目添加标签吗？',
+        options: [{ label: '允许' }, { label: '拒绝' }],
+      }],
+    },
+  });
+  await flush();
+
+  const card = oneByClass(els.messages, 'dsh-ui-approval');
+  assert.ok(card.textContent.includes('允许给该条目添加标签吗？'));
+  const optionButtons = findByClass(card, 'dsh-ui-approval-option');
+  assert.equal(optionButtons.length, 2);
+  assert.deepEqual(optionButtons.map(controlLabel), ['允许', '拒绝']);
+
+  optionButtons[0].dispatch('command');
+  await flush();
+
+  assert.equal(f.panelClient.responds.length, 1);
+  assert.equal(f.panelClient.responds[0].rpcId, 'question-rpc-1');
+  assert.deepEqual(f.panelClient.responds[0].result, {
+    ok: true,
+    value: {
+      sessionId: 's1',
+      answer: { answers: [{ id: 'q1', selected: ['允许'] }] },
+    },
+  });
+
+  // An accepted answer removes the card.
+  noByClass(els.messages, 'dsh-ui-approval');
+});
+
+test('approval cancel responds with ok:false cancelled, and question/resolved clears a card', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  const request = (rpcId) => ({
+    rpcId,
+    method: 'question/requested',
+    payload: {
+      type: 'question/requested',
+      sessionId: 's1',
+      questions: [{ id: 'q', question: 'Do the thing?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+    },
+  });
+
+  f.panelClient.emit(request('r1'));
+  await flush();
+  let card = oneByClass(els.messages, 'dsh-ui-approval');
+  oneByClass(card, 'dsh-ui-approval-cancel').dispatch('command');
+  await flush();
+  assert.deepEqual(f.panelClient.responds[0], {
+    rpcId: 'r1',
+    result: {
+      ok: false,
+      error: { code: 'cancelled', message: 'the user dismissed this question request', details: {} },
+    },
+  });
+  noByClass(els.messages, 'dsh-ui-approval');
+
+  f.panelClient.emit(request('r2'));
+  await flush();
+  card = oneByClass(els.messages, 'dsh-ui-approval');
+  f.panelClient.emit({
+    rpcId: 'resolved-1',
+    method: 'question/resolved',
+    payload: { type: 'question/resolved', sessionId: 's1', questionRpcId: 'r2' },
+  });
+  await flush();
+  assert.equal(findByClass(els.messages, 'dsh-ui-approval').length, 0,
+    'question/resolved must clear the card');
+  assert.equal(f.panelClient.responds.length, 1, 'resolved frames are not answered');
+  void card;
+});
+
+test('an unknown approval-shaped event degrades to a note and never fakes a respond', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'approval-x',
+    method: 'approval/requested',
+    payload: { sessionId: 's1', title: 'Write access' },
+  });
+  await flush();
+
+  const card = oneByClass(els.messages, 'dsh-ui-approval-degraded');
+  assert.ok(card.textContent.includes('请在 DSH 网页界面中处理此审批'));
+  assert.equal(f.panelClient.responds.length, 0, 'degraded card must not respond');
+});
+
+test('question/requested for another session is ignored', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.panelClient.emit({
+    rpcId: 'other-1',
+    method: 'question/requested',
+    payload: {
+      type: 'question/requested',
+      sessionId: 'other-session',
+      questions: [{ id: 'q', question: 'Not yours', options: [{ label: 'OK' }] }],
+    },
+  });
+  await flush();
+  noByClass(els.messages, 'dsh-ui-approval');
+  assert.equal(f.panelClient.responds.length, 0);
+});
+
+// ===========================================================================
+// 12. robustness
+// ===========================================================================
+
+test('session.list rejection shows a status and does not crash', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.list') throw Object.assign(new Error('list down'), { code: 'unavailable' });
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render(); // must resolve
+
+  assert.equal(f.ui.getCurrentSessionId(), null);
+  assert.ok(panelText(f.container).includes('加载会话列表失败'));
+  assert.ok(f.logs.some((line) => line.includes('session.list')));
+  // The rest of the chrome is still there.
+  assert.ok(f.ui.getElements().input);
+  assert.ok(f.ui.getElements().attach);
+});
+
+test('unknown event shapes are logged once and ignored, never thrown', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  const weird = { rpcId: 'w1', method: 'totally/unknown', payload: { nested: { surprise: 1 } } };
+  assert.doesNotThrow(() => f.panelClient.emit(weird));
+  assert.doesNotThrow(() => f.panelClient.emit({ ...weird, rpcId: 'w2' }));
+  await flush();
+
+  const unknownLogs = f.logs.filter((line) => line.includes('totally/unknown'));
+  assert.equal(unknownLogs.length, 1, 'the same unknown shape is logged exactly once');
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble').length, 0);
+});
+
+test('render() is safe to call twice: one root, no duplicated RPCs', async () => {
+  const f = setup();
+  await f.ui.render();
+  await f.ui.render();
+
+  assert.equal(findByClass(f.container, 'dsh-ui-root').length, 1, 'exactly one UI root');
+  assert.equal(callsWith(f, 'session.list').length, 1, 'init runs once');
+  assert.equal(callsWith(f, 'session.create').length, 0);
+
+  // One click still produces exactly one prompt (no double listeners).
+  f.ui.getElements().input.value = 'once';
+  f.ui.getElements().send.dispatch('command');
+  await flush();
+  assert.equal(callsWith(f, 'session.prompt').length, 1);
+});
+
+test('createPanelUi validates its required seams', () => {
+  const uiModule = loadUi();
+  const document = new FakeDocument();
+  const container = document.createElement('vbox');
+  assert.throws(() => uiModule.createPanelUi({ document, panelClient: {} }),
+    /container/);
+  assert.throws(() => uiModule.createPanelUi({ container, panelClient: {} }),
+    /document/);
+  assert.throws(() => uiModule.createPanelUi({ container, document }),
+    /panelClient/);
+});

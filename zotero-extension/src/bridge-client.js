@@ -11,6 +11,12 @@
  *   - answer server `ping` with `pong`,
  *   - dispatch `tool.call` frames to the injected executor and reply with a
  *     correlated `tool.result`, aborting in-flight work on `tool.cancel`,
+ *   - fan EVERY parsed inbound frame out to the additive `onFrame` hook
+ *     (constructor sink plus runtime `onFrame(listener)` subscribers) so the
+ *     panel RPC layer (`panel-client.js`) can ride this same socket, while
+ *     tolerating — never closing on — panel-channel frames (`rpc.result`,
+ *     `respond.result`, `event`) and any future frame type,
+ *   - expose a public `send(frame)` seam for pre-encoded client frames,
  *   - reconnect with exponential backoff (500ms base, x2, capped at 10s,
  *     with jitter) after any loss, and never after `stop()`.
  */
@@ -75,6 +81,10 @@
      *   `(frame, {signal, sessionId}) => Promise<result>`; its value becomes
      *   `tool.result.result`, a rejection becomes `ok:false`.
      * @param {Function} [options.onStateChange] - `(state) => void`.
+     * @param {Function} [options.onFrame] - additive `(frame) => void` base
+     *   sink; fires for EVERY parsed inbound frame, in addition to that
+     *   frame's internal handling. Runtime subscribers register via
+     *   `onFrame(listener)`; both paths fire through `_emitFrame`.
      * @param {Function} [options.log] - diagnostic sink.
      * @param {Function} [options.now] - clock for `expiresAt` checks.
      * @param {Function} [options.random] - jitter source.
@@ -112,6 +122,12 @@
       this._onStateChange = typeof opts.onStateChange === 'function'
         ? opts.onStateChange
         : null;
+      // Additive frame hook: the constructor sink is a base observer; runtime
+      // subscribers (panel-client.js) register through `onFrame(listener)`.
+      // Both fire for every parsed frame via `_emitFrame`.
+      this._onFrame = typeof opts.onFrame === 'function' ? opts.onFrame : null;
+      /** @type {Set<Function>} runtime frame subscribers. */
+      this._frameListeners = new Set();
       this._log = typeof opts.log === 'function'
         ? opts.log
         : function () {};
@@ -162,6 +178,62 @@
     /** Number of tool calls currently executing. */
     get pendingCalls() {
       return this._pending.size;
+    }
+
+    /**
+     * Subscribe to every parsed inbound server frame.
+     *
+     * Additive by contract: a frame reaches these listeners exactly once,
+     * IN ADDITION to its internal handling — `hello.ok` still authenticates,
+     * `tool.call` still executes, `ping` still gets a `pong`, `error` still
+     * closes — and panel-channel frames (`rpc.result`, `respond.result`,
+     * `event`) plus any future type are tolerated rather than rejected, so
+     * the socket stays alive. This is the runtime seam `panel-client.js`
+     * uses; the constructor's `onFrame` option is a separate base sink that
+     * fires alongside these listeners.
+     *
+     * @param {Function} listener - `(frame) => void`.
+     * @returns {Function} idempotent unsubscribe (a no-op for non-functions).
+     */
+    onFrame(listener) {
+      if (typeof listener !== 'function') return function () {};
+      this._frameListeners.add(listener);
+      var self = this;
+      var removed = false;
+      return function () {
+        if (removed) return;
+        removed = true;
+        self._frameListeners.delete(listener);
+      };
+    }
+
+    /**
+     * Fan one parsed frame out to the base sink and every runtime listener.
+     * A throwing observer must never break protocol handling, so each call
+     * is isolated in its own try/catch.
+     *
+     * @param {object} frame - one parsed inbound server frame.
+     * @returns {void}
+     */
+    _emitFrame(frame) {
+      if (this._onFrame) {
+        try {
+          this._onFrame(frame);
+        } catch (error) {
+          this._log('dsh-zotero: onFrame sink failed: ' + errorMessage(error));
+        }
+      }
+      if (this._frameListeners.size === 0) return;
+      // Snapshot so an observer that unsubscribes during dispatch cannot skip
+      // a sibling listener.
+      var listeners = Array.from(this._frameListeners);
+      for (var i = 0; i < listeners.length; i++) {
+        try {
+          listeners[i](frame);
+        } catch (error) {
+          this._log('dsh-zotero: frame listener failed: ' + errorMessage(error));
+        }
+      }
     }
 
     /** Begin discovery and the reconnect loop. Idempotent. */
@@ -306,6 +378,11 @@
       }
       if (!frame || typeof frame !== 'object' || typeof frame.t !== 'string') return;
 
+      // Additive hook: every parsed frame — consumed by us or not — reaches
+      // the panel layer exactly once, BEFORE internal handling so even a
+      // frame that closes the socket (`error`) stays observable.
+      this._emitFrame(frame);
+
       switch (frame.t) {
         case 'hello.ok':
           this._onHelloOk(frame);
@@ -324,7 +401,17 @@
           this._closeSocket();
           break;
         default:
-          this._log('dsh-zotero: ignoring server frame ' + frame.t);
+          // Panel-channel frames (`rpc.result`, `respond.result`, `event`)
+          // and any future frame are first-class protocol traffic now:
+          // `_emitFrame` above already delivered them, so tolerate and keep
+          // the socket alive. Only a genuinely unrecognised type is worth a
+          // log line — the three panel frames are routine (event deltas can
+          // be frequent) and would otherwise spam the diagnostic sink.
+          if (frame.t !== 'rpc.result'
+            && frame.t !== 'respond.result'
+            && frame.t !== 'event') {
+            this._log('dsh-zotero: tolerating unknown server frame ' + frame.t);
+          }
           break;
       }
     }
@@ -602,6 +689,24 @@
         this._log('dsh-zotero: send failed: ' + errorMessage(error));
         return false;
       }
+    }
+
+    /**
+     * Send one pre-encoded client frame through the live socket; false when
+     * the socket is not open.
+     *
+     * Public seam for the panel RPC layer (`panel-client.js`), so it never
+     * reaches into the private socket. Identical contract to the internal
+     * `_send`: the frame is JSON-serialized and written only while the
+     * client is not stopped and the socket is OPEN. Authentication state
+     * (`hello.ok`) is deliberately NOT required — `hello` itself is sent
+     * before it, and the panel simply times out if it calls too early.
+     *
+     * @param {object} frame - one client frame (`rpc`, `respond`, `pong`, ...).
+     * @returns {boolean} true when the frame was written, false otherwise.
+     */
+    send(frame) {
+      return this._send(frame);
     }
 
     _setState(state) {

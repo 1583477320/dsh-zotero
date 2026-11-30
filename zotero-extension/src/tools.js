@@ -241,6 +241,178 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Shared reader text extraction (tool handler + context capture)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Best-effort document title for an open reader. Never throws.
+   *
+   * The facade supplies the Zotero-aware part (`getReaderTitle`, item or
+   * parent title); a plain `reader._title` and finally `'(untitled reader)'`
+   * cover facades that predate that method (and the unit-test mock).
+   *
+   * @param {object} facade - Zotero facade.
+   * @param {object} reader - reader.
+   * @returns {string} non-empty document title.
+   */
+  function readerDocumentTitle(facade, reader) {
+    var title = '';
+    if (facade && typeof facade.getReaderTitle === 'function') {
+      try {
+        title = facade.getReaderTitle(reader);
+      } catch (_error) {
+        title = '';
+      }
+    }
+    if (typeof title !== 'string' || title.trim() === '') {
+      try {
+        title = reader && reader._title ? String(reader._title) : '';
+      } catch (_error) {
+        title = '';
+      }
+    }
+    return title || '(untitled reader)';
+  }
+
+  /**
+   * Extract text from the open reader against a pure facade.
+   *
+   * This is the ONE implementation of reader text access: the
+   * `zotero_get_reader_text` tool and the side-panel context collector
+   * (`src/context.js`) both call it, so their extraction, clamping and
+   * truncation behaviour can never drift apart. It references no Zotero
+   * global — everything goes through the injected facade, which is what
+   * keeps the Node unit tests able to drive it with a mock facade.
+   *
+   * Modes:
+   *  - `'selection'` — current selection; empty settles as
+   *    `content-unavailable` (tool contract).
+   *  - `'page'`      — one PDF page (`options.page`, 1-based); a non-PDF
+   *    reader is `bad-args`; an empty page is `content-unavailable`.
+   *  - `'item'`      — whole-document/notes text; none is
+   *    `content-unavailable`.
+   *  - `'auto'`      — context capture only: selection, else item, else the
+   *    PDF viewer's CURRENT page when the facade can derive one, else `''`.
+   *    `auto` never raises `content-unavailable`: an empty `text` tells the
+   *    caller to fall through to the next context source, and a throw from
+   *    any sub-stage is swallowed so a later sub-stage can still succeed.
+   *
+   * The returned text is truncated to `maxChars` (clamped to the protocol's
+   * [500, 32000] window) with the `\n…[truncated N chars]` suffix, exactly
+   * as the tool has always done.
+   *
+   * @param {object} facade - Zotero facade.
+   * @param {object} [options]
+   * @param {'selection'|'page'|'item'|'auto'} [options.mode='selection']
+   * @param {number} [options.page] - 1-based page for `mode:'page'`.
+   * @param {number} [options.maxChars] - text budget, clamped [500, 32000].
+   * @returns {Promise<{kind:'reader', title:string, text:string, mode:string}>}
+   *   `kind` is always `'reader'`; `mode` records which branch produced the
+   *   text (`''` when `auto` found nothing). Callers that build a BridgeServer
+   *   payload must forward only `kind`/`title`/`text`.
+   * @throws {ZToolError} `bad-args`, `no-active-tab`, or `content-unavailable`
+   *   for the explicit modes.
+   */
+  async function extractReaderText(facade, options) {
+    var opts = options || {};
+    var mode = opts.mode === undefined || opts.mode === null ? 'selection' : opts.mode;
+    if (mode !== 'selection' && mode !== 'page' && mode !== 'item' && mode !== 'auto') {
+      throw new ZToolError('bad-args', "mode must be one of 'selection', 'page', or 'item'");
+    }
+    var maxChars = clampMaxChars(opts.maxChars);
+
+    var reader = await facade.getActiveReader();
+    if (!reader) {
+      throw new ZToolError('no-active-tab', 'no reader is open in the active tab');
+    }
+
+    var title = readerDocumentTitle(facade, reader);
+    var text;
+    var usedMode = mode;
+
+    if (mode === 'auto') {
+      // Each sub-stage is isolated: a failure here must not hide a usable
+      // fallback, and an empty outcome must not abort the whole capture.
+      var selection = '';
+      try {
+        selection = facade.getReaderSelection(reader);
+      } catch (_error) {
+        selection = '';
+      }
+      if (typeof selection === 'string' && selection.trim() !== '') {
+        text = selection;
+        usedMode = 'selection';
+      } else {
+        var itemText = null;
+        try {
+          itemText = await facade.getReaderItemText(reader);
+        } catch (_error) {
+          itemText = null;
+        }
+        if (typeof itemText === 'string' && itemText.trim() !== '') {
+          text = itemText;
+          usedMode = 'item';
+        } else if (facade.getReaderType(reader) === 'pdf'
+            && typeof facade.getReaderCurrentPage === 'function') {
+          var currentPage = null;
+          try {
+            currentPage = facade.getReaderCurrentPage(reader);
+          } catch (_error) {
+            currentPage = null;
+          }
+          if (typeof currentPage === 'number' && Number.isFinite(currentPage) && currentPage >= 1) {
+            var pageText = '';
+            try {
+              pageText = await facade.getReaderPageText(reader, Math.trunc(currentPage));
+            } catch (_error) {
+              pageText = '';
+            }
+            if (typeof pageText === 'string' && pageText.trim() !== '') {
+              text = pageText;
+              usedMode = 'page';
+            }
+          }
+        }
+        if (text === undefined) {
+          text = '';
+          usedMode = '';
+        }
+      }
+    } else if (mode === 'selection') {
+      text = facade.getReaderSelection(reader);
+      if (typeof text !== 'string' || text.trim() === '') {
+        throw new ZToolError('content-unavailable', 'no text is selected in the active reader');
+      }
+    } else if (mode === 'page') {
+      if (facade.getReaderType(reader) !== 'pdf') {
+        throw new ZToolError('bad-args', "mode='page' requires a PDF reader");
+      }
+      var page = opts.page === undefined || opts.page === null ? 1 : opts.page;
+      if (typeof page !== 'number' || !Number.isFinite(page) || page < 1 || Math.trunc(page) !== page) {
+        throw new ZToolError('bad-args', 'page must be a positive integer');
+      }
+      text = await facade.getReaderPageText(reader, page);
+      if (typeof text !== 'string' || text.trim() === '') {
+        throw new ZToolError('content-unavailable', 'no extractable text on page ' + String(page));
+      }
+    } else {
+      text = await facade.getReaderItemText(reader);
+      if (typeof text !== 'string' || text.trim() === '') {
+        throw new ZToolError('content-unavailable', 'the open reader has no extractable text');
+      }
+    }
+
+    if (typeof text !== 'string') {
+      text = text === undefined || text === null ? '' : String(text);
+    }
+    if (text.length > maxChars) {
+      var dropped = text.length - maxChars;
+      text = text.slice(0, maxChars) + '\n…[truncated ' + String(dropped) + ' chars]';
+    }
+    return { kind: 'reader', title: title, text: text, mode: usedMode };
+  }
+
+  // ---------------------------------------------------------------------------
   // Dispatch table (pure; depends only on the facade)
   // ---------------------------------------------------------------------------
 
@@ -297,47 +469,19 @@
 
     /** Read text from the currently open reader. */
     zotero_get_reader_text: async function zoteroGetReaderText(facade, args) {
-      var mode = args.mode === undefined || args.mode === null ? 'selection' : args.mode;
-      if (mode !== 'selection' && mode !== 'page' && mode !== 'item') {
-        throw new ZToolError('bad-args', "mode must be one of 'selection', 'page', or 'item'");
-      }
-      var maxChars = clampMaxChars(args.maxChars);
-
-      var reader = await facade.getActiveReader();
-      if (!reader) {
-        throw new ZToolError('no-active-tab', 'no reader is open in the active tab');
-      }
-
-      var text;
-      if (mode === 'selection') {
-        text = facade.getReaderSelection(reader);
-        if (typeof text !== 'string' || text.trim() === '') {
-          throw new ZToolError('content-unavailable', 'no text is selected in the active reader');
-        }
-      } else if (mode === 'page') {
-        if (facade.getReaderType(reader) !== 'pdf') {
-          throw new ZToolError('bad-args', "mode='page' requires a PDF reader");
-        }
-        var page = args.page === undefined || args.page === null ? 1 : args.page;
-        if (typeof page !== 'number' || !Number.isFinite(page) || page < 1 || Math.trunc(page) !== page) {
-          throw new ZToolError('bad-args', 'page must be a positive integer');
-        }
-        text = await facade.getReaderPageText(reader, page);
-        if (typeof text !== 'string' || text.trim() === '') {
-          throw new ZToolError('content-unavailable', 'no extractable text on page ' + String(page));
-        }
-      } else {
-        text = await facade.getReaderItemText(reader);
-        if (typeof text !== 'string' || text.trim() === '') {
-          throw new ZToolError('content-unavailable', 'the open reader has no extractable text');
-        }
-      }
-
-      if (text.length > maxChars) {
-        var dropped = text.length - maxChars;
-        text = text.slice(0, maxChars) + '\n…[truncated ' + String(dropped) + ' chars]';
-      }
-      return text;
+      var input = args && typeof args === 'object' ? args : {};
+      // Shared extraction lives in `extractReaderText` so the context
+      // collector (src/context.js) uses byte-identical reader logic. The tool
+      // wire contract is a plain string — `executeTool` applies `formatValue`
+      // — so only `text` is forwarded; the shared `kind`/`title`/`mode`
+      // fields exist for context capture and must not change this tool's
+      // payload shape.
+      var result = await extractReaderText(facade, {
+        mode: input.mode,
+        page: input.page,
+        maxChars: input.maxChars,
+      });
+      return result.text;
     },
 
     /** List the child notes of an item. */
@@ -1038,6 +1182,101 @@
       return texts.length > 0 ? texts.join('\n\n') : null;
     }
 
+    /**
+     * Document title for an open reader, for context capture.
+     *
+     * A reader's `itemID` is usually a CHILD item — a PDF/EPUB attachment, a
+     * note, or an annotation. Those children either have no meaningful title
+     * of their own or expose the filename, so the parent item's title (the
+     * actual paper) is preferred whenever a parent exists; a standalone item
+     * contributes its own title. `reader._title` (Zotero's own tab label) and
+     * finally `'(untitled reader)'` are the last resorts.
+     *
+     * @param {object} reader - reader.
+     * @returns {string} non-empty document title.
+     */
+    function getReaderTitle(reader) {
+      var item = null;
+      try {
+        item = Zotero.Items.get(reader.itemID);
+      } catch (_error) {
+        item = null;
+      }
+      var parent = null;
+      if (item) {
+        try {
+          parent = item.parentItem || null;
+        } catch (_error) {
+          parent = null;
+        }
+        if (!parent) {
+          try {
+            if (item.parentKey) {
+              parent = Zotero.Items.getByLibraryAndKey(item.libraryID, item.parentKey) || null;
+            }
+          } catch (_error) {
+            parent = null;
+          }
+        }
+        if (!parent) {
+          try {
+            if (item.parentID) parent = Zotero.Items.get(item.parentID) || null;
+          } catch (_error) {
+            parent = null;
+          }
+        }
+      }
+
+      var title = '';
+      if (parent) {
+        try {
+          title = parent.getField('title') || '';
+        } catch (_error) {
+          title = '';
+        }
+      }
+      if (!title && item) {
+        try {
+          title = item.getField('title') || '';
+        } catch (_error) {
+          title = '';
+        }
+      }
+      if (!title) {
+        try {
+          title = reader && reader._title ? String(reader._title) : '';
+        } catch (_error) {
+          title = '';
+        }
+      }
+      return title || '(untitled reader)';
+    }
+
+    /**
+     * 1-based page the PDF viewer is currently showing, or `null` when the
+     * viewer does not expose one (not ready, or not a PDF). Used by the
+     * context collector's `auto` fallback so it captures a reasonable chunk
+     * instead of arbitrarily page 1.
+     *
+     * @param {object} reader - PDF reader.
+     * @returns {number|null} current page, or null.
+     */
+    function getReaderCurrentPage(reader) {
+      try {
+        var primaryView = reader._internalReader && reader._internalReader._primaryView;
+        var viewWindow = primaryView && primaryView._iframeWindow;
+        var application = viewWindow && viewWindow.PDFViewerApplication;
+        var viewer = application && (application.pdfViewer || application);
+        var number = viewer && viewer.currentPageNumber;
+        if (typeof number === 'number' && Number.isFinite(number) && number >= 1) {
+          return Math.trunc(number);
+        }
+      } catch (_error) {
+        // viewer not ready or not a PDF
+      }
+      return null;
+    }
+
     /** Items currently selected in the Zotero pane. */
     function getSelectedItems() {
       if (!ZoteroPane || typeof ZoteroPane.getSelectedItems !== 'function') return [];
@@ -1132,6 +1371,8 @@
       getReaderSelection: getReaderSelection,
       getReaderPageText: getReaderPageText,
       getReaderItemText: getReaderItemText,
+      getReaderTitle: getReaderTitle,
+      getReaderCurrentPage: getReaderCurrentPage,
 
       // metadata
       getZoteroVersion: function () {
@@ -1149,6 +1390,10 @@
     noteFragment: noteFragment,
     noteTitle: noteTitle,
     createZoteroFacade: createZoteroFacade,
+    // Shared reader extraction used by the zotero_get_reader_text handler and
+    // by src/context.js; additive export so context capture never duplicates
+    // reader logic.
+    extractReaderText: extractReaderText,
   };
 })(
   typeof this !== 'undefined' && this

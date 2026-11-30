@@ -18,6 +18,7 @@
  *   unmount(window)               remove everything this shell injected
  *   isVisible(window)             reads the panel's collapsed state
  *   setVisible(window, bool)      toggle collapsed; does NOT unmount
+ *   getBody(window)               the body vbox (P8's chat-UI container)
  *   refresh(window)               no-op placeholder (P8 extends it)
  *
  * A `Map` keyed by window holds one record each, mirroring `src/menu.js`, so
@@ -254,7 +255,7 @@
    * @param {Function} [options.onToggleVisible] - `(window, bool) => void`.
    * @param {Function} [options.log] - diagnostic sink.
    * @returns {{mount: Function, unmount: Function, isVisible: Function,
-   *            setVisible: Function, refresh: Function}}
+   *            setVisible: Function, getBody: Function, refresh: Function}}
    */
   function createPanelShell(options) {
     var opts = options || {};
@@ -705,6 +706,22 @@
     }
 
     /**
+     * The body vbox of one mounted panel — the container `src/panel-ui.js`
+     * fills (Task P8). Additive seam so bootstrap can obtain the body
+     * without reaching into mount()'s record. Returns null for unmounted
+     * or unknown windows; never throws.
+     *
+     * @param {object} window - the same window object passed to mount().
+     * @returns {object|null} the body element, or null when not mounted.
+     */
+    function getBody(window) {
+      if (!window) return null;
+      var record = mounted.get(window);
+      if (!record || !record.body) return null;
+      return record.body;
+    }
+
+    /**
      * Push live state into the panel. P6: no-op placeholder — P8 will extend
      * this to re-render the body from bridge/session state.
      *
@@ -724,6 +741,7 @@
       unmount: unmount,
       isVisible: isVisible,
       setVisible: setVisible,
+      getBody: getBody,
       refresh: refresh,
     };
   }
