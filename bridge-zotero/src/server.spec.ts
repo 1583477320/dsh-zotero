@@ -251,6 +251,25 @@ describe('isLoopbackOrigin', () => {
     expect(isLoopbackOrigin('file://')).toBe(false)
     expect(isLoopbackOrigin('')).toBe(false)
   })
+
+  it('accepts the opaque origin Zotero 10 reports only from a loopback Host', () => {
+    // Without a Host header there is nothing to scope the opaque origin to.
+    expect(isLoopbackOrigin('null')).toBe(false)
+    expect(isLoopbackOrigin('null', '127.0.0.1:59025')).toBe(true)
+    expect(isLoopbackOrigin('null', 'localhost:59025')).toBe(true)
+    expect(isLoopbackOrigin('null', '[::1]:59025')).toBe(true)
+    expect(isLoopbackOrigin('null', 'evil.example:59025')).toBe(false)
+    expect(isLoopbackOrigin('null', 'localhost.evil.example:59025')).toBe(false)
+    expect(isLoopbackOrigin('null', '127.0.0.1.evil.example:59025')).toBe(false)
+  })
+
+  it('accepts privileged Gecko origins a web page cannot forge', () => {
+    expect(isLoopbackOrigin('chrome://zotero/content/zotero.xhtml')).toBe(true)
+    expect(isLoopbackOrigin('resource://zotero/')).toBe(true)
+    expect(isLoopbackOrigin('jar:file:///C:/Zotero/omni.ja!/')).toBe(true)
+    // file: is reachable by local web content and stays rejected.
+    expect(isLoopbackOrigin('file://')).toBe(false)
+  })
 })
 
 describe('BridgeServer authentication', () => {
@@ -305,6 +324,20 @@ describe('BridgeServer authentication', () => {
 
     expect(client.opened).toBe(true)
     await authenticate(client)
+    closeQuietly(client.ws)
+  })
+
+  it('accepts Origin: null from a loopback Host (the Zotero 10 bootstrap WebSocket)', async () => {
+    const harness = await startBridge()
+    harnesses.push(harness)
+    // The ws client derives Host from the loopback URL, which is exactly what
+    // the bootstrap extension sends when it connects to the discovered wsUrl.
+    const client = await connect(harness.url, { origin: 'null' })
+    openedClients.push(client)
+
+    expect(client.opened).toBe(true)
+    await authenticate(client)
+    expect(harness.bridge.hasConnection()).toBe(true)
     closeQuietly(client.ws)
   })
 

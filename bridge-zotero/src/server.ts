@@ -134,26 +134,65 @@ export function messageToText(data: Buffer | ArrayBuffer | Buffer[]): string {
  * Absence is allowed on purpose: the Zotero side is a bootstrap extension
  * (a plain script, not a browser document) and sends no Origin at all. A
  * browser page always sends one, so "no Origin" cannot be forged by a page.
- * When present, the origin must be an `http:`/`https:` origin whose host is
- * a loopback literal — a foreign host, `null` (sandboxed frames), `file:`,
- * or a lookalike such as `localhost.evil.example` is rejected.
+ * When present, an `http:`/`https:` origin must have a loopback host — a
+ * foreign host, `file:`, or a lookalike such as `localhost.evil.example` is
+ * rejected.
+ *
+ * Two further shapes are accepted because Zotero 10's bootstrap WebSocket
+ * cannot present a loopback http origin: Gecko creates the socket from a
+ * system-principal chrome context, which serializes the origin as `null`
+ * (or as a `chrome:`/`resource:`/`jar:` URI depending on the build). A web
+ * page can also produce `null` through a sandboxed opaque-origin frame, so
+ * `null` is only accepted when the upgrade's `Host` header itself names a
+ * loopback address — a DNS-rebinding client connects to the rebound
+ * hostname and sends that as Host. The privileged URI schemes cannot be
+ * produced by a web page at all (the browser, not the page, sets Origin on
+ * a WebSocket), so they pass unconditionally. The bearer token presented in
+ * `hello` remains the actual authenticator; this gate is defense in depth.
  * @param origin - the `Origin` request header, or `undefined` when absent.
+ * @param hostHeader - the `Host` request header, used to scope `null` origins.
  * @returns true when the upgrade may proceed.
  */
-export function isLoopbackOrigin(origin: string | undefined): boolean {
+export function isLoopbackOrigin(origin: string | undefined, hostHeader?: string): boolean {
   if (origin === undefined) return true
+  if (origin === 'null') return isLoopbackHostHeader(hostHeader)
   let url: URL
   try {
     url = new URL(origin)
   } catch {
     return false
   }
+  if (url.protocol === 'chrome:' || url.protocol === 'resource:' || url.protocol === 'jar:') return true
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
   const host = url.hostname.toLowerCase()
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
   // user:pass@ loopback origins are not something a real page can present
   // and are not part of the accepted shape, so refuse them too.
   return loopback && url.username === '' && url.password === ''
+}
+
+/**
+ * Whether a `Host` header names a loopback authority (port is ignored).
+ *
+ * Scopes `Origin: null` upgrades: a legitimate local client connects to
+ * `127.0.0.1:<port>` and sends that as Host, while a rebinding client
+ * connects to the attacker's hostname and sends it instead.
+ * @param hostHeader - the `Host` request header.
+ * @returns true for loopback literals and `localhost`, with or without a port.
+ */
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (typeof hostHeader !== 'string' || hostHeader === '') return false
+  let hostname = hostHeader
+  if (hostname.charAt(0) === '[') {
+    const close = hostname.indexOf(']')
+    if (close === -1) return false
+    hostname = hostname.slice(0, close + 1)
+  } else {
+    const colon = hostname.lastIndexOf(':')
+    if (colon !== -1 && hostname.indexOf(':') === colon) hostname = hostname.slice(0, colon)
+  }
+  const host = hostname.toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
 }
 
 /**
@@ -191,7 +230,7 @@ export class BridgeServer {
       return
     }
     const origin = req.headers.origin
-    if (!isLoopbackOrigin(origin)) {
+    if (!isLoopbackOrigin(origin, req.headers.host)) {
       socket.destroy()
       return
     }
