@@ -829,6 +829,13 @@
     '  background-color: #f7f7f7;',
     '  border-left: 1px solid #cfcfcf;',
     '  min-width: ' + MIN_WIDTH + 'px;',
+    // The panel is a flex item of #browser and Gecko derives its base size
+    // from content when the XUL width attribute is over-constrained, so a long
+    // assistant line (or a nowrap heading) can balloon the panel across the
+    // paper. A percentage ceiling is resolved against #browser, so the panel
+    // can never cover more than this share of the window no matter what the
+    // content looks like; splitter resizes stay possible below the ceiling.
+    '  max-width: 45%;',
     // The reader's right pane lives INSIDE #appcontent; squeezing #appcontent
     // to make room for this dock makes that pane's hbox overflow to the right,
     // painting across this panel's rectangle. As a flex child of #browser,

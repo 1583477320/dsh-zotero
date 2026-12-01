@@ -1433,6 +1433,21 @@ test('STRINGS zh and en differ, and stringsForLocale maps locales as documented'
   assert.equal(uiModule.stringsForLocale(null), en);
 });
 
+test('injected stylesheet caps intrinsic widths so long content cannot widen the panel', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const style = f.document.getElementById(f.uiModule.STYLE_ID);
+  assert.ok(style, 'the UI stylesheet must be injected');
+  const css = String(style.textContent || '');
+  // The heading keeps nowrap (that is what makes the ellipsis possible) but
+  // its untruncated width must not leak into the panel's intrinsic width.
+  assert.match(css, /text-overflow:\s*ellipsis;\s*max-width:\s*100%/,
+    'heading contribution must be capped at the messages width');
+  assert.match(css, /\.dsh-ui-messages\s*\{[^}]*min-width:\s*0;/s,
+    'messages must be allowed to shrink instead of forcing the panel wider');
+});
+
 // ===========================================================================
 // 11. approvals (research-based vocabulary, full implementation)
 // ===========================================================================

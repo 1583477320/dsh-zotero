@@ -600,7 +600,7 @@
     '.dsh-ui-chip-label { -moz-box-flex: 1; flex: 1; min-width: 0; color: #2c5e2c; }',
     '.dsh-ui-chip-dismiss { margin-left: 4px; margin-right: 0; }',
     '.dsh-ui-messages {',
-    '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 0;',
+    '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 0; min-width: 0; max-width: 100%;',
     '  overflow-y: auto; overflow-x: hidden;',
     '  display: flex; flex-direction: column;',
     '  padding: 2px 8px 6px 8px; box-sizing: border-box;',
@@ -608,8 +608,12 @@
     '.dsh-ui-heading {',
     '  font-size: 12px; font-weight: 600; color: #555555;',
     '  padding: 4px 2px 6px 2px; border-bottom: 1px solid #e0e0e0;',
+    // nowrap is what makes the ellipsis work, but it also makes this element's
+    // intrinsic width the full untruncated title — enough to drag the whole
+    // panel wider than the window after a long session title arrives.
+    // max-width caps that contribution at the messages width instead.
     '  margin-bottom: 6px; white-space: nowrap; overflow: hidden;',
-    '  text-overflow: ellipsis;',
+    '  text-overflow: ellipsis; max-width: 100%;',
     '}',
     '.dsh-ui-banner {',
     '  background-color: #fff3cd; border: 1px solid #e6d38a;',
