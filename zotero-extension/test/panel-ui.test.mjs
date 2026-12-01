@@ -1254,9 +1254,9 @@ test('stop button: during a run it calls session.cancel and reverts on a termina
   els.send.dispatch('command');
   await flush();
 
-  assert.equal(controlLabel(els.send), '停止', 'send becomes stop while running');
-  assert.equal(els.send.textContent, '停止',
-    'XHTML button: the glyph is textContent, always painted (not anonymous content)');
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true', 'send becomes stop while running');
+  assert.equal(els.send.getAttribute('aria-label'), '停止', 'accessible name follows the state');
+  assert.equal(els.send.textContent, '', 'icon-only: no text may appear in the send button');
   els.send.dispatch('command');
   await flush();
 
@@ -1265,7 +1265,7 @@ test('stop button: during a run it calls session.cancel and reverts on a termina
   assert.deepEqual(cancels[0].payload, { sessionId: 's1' });
 
   // Still running until the host confirms (do not revert optimistically).
-  assert.equal(controlLabel(els.send), '停止');
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true');
 
   f.panelClient.emit({
     rpcId: 'state-1',
@@ -1273,8 +1273,9 @@ test('stop button: during a run it calls session.cancel and reverts on a termina
     payload: { sessionId: 's1', cursor: 5, active: true, running: false, queue: null, pendingInput: [] },
   });
   await flush();
-  assert.equal(controlLabel(els.send), '发送', 'button reverts after the terminal state');
-  assert.equal(els.send.textContent, '发送');
+  assert.equal(els.send.getAttribute('dsh-stop'), null, 'button reverts after the terminal state');
+  assert.equal(els.send.getAttribute('aria-label'), '发送');
+  assert.equal(els.send.textContent, '');
 });
 
 test('a durable assistant/message settles the transient bubble without duplicating it', async () => {
@@ -1706,6 +1707,14 @@ test('the panel paints in the dsh visual language (tokens, whale avatar, blue bu
   assert.match(css, /\.dsh-ui-bubble-user\s*\{[\s\S]*?border-radius:\s*15px 15px 5px 15px;/);
   // Composer is the rounded white dsh box.
   assert.match(css, /\.dsh-ui-composer\s*\{[\s\S]*?border-radius:\s*17px;/);
+  // Send is icon-only: a background-image glyph in both states, and a
+  // disabled treatment that keeps the icon legible (not a pale blank box).
+  assert.match(css, /\.dsh-ui-send\s*\{[\s\S]*?background-image:\s*url\("data:image\/svg\+xml,/,
+    'the send glyph is a background-image data URI, independent of text');
+  assert.match(css, /\.dsh-ui-send\[dsh-stop="true"\]\s*\{[\s\S]*?background-image:/,
+    'stop mode swaps the glyph without touching the DOM');
+  assert.match(css, /\.dsh-ui-send:disabled\s*\{\s*opacity:/,
+    'disabled dims the icon instead of turning the button into a blank box');
 });
 
 // ===========================================================================
