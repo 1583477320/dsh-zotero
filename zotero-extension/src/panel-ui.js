@@ -28,7 +28,9 @@
  *                         `{}`; the host defaults the working directory.
  *                         [App.tsx:1441, remote-host-api.ts:925-935]
  *   session.prompt  {sessionId, mode:'queue',
- *                    content:[{type:'text', text}]}  → ack
+ *                    content:[{type:'text', text},
+ *                             {type:'image', mediaType, data, name?}]}
+ *                    → ack   (images inline; verified rc.1 jsonSchema)
  *                         [App.tsx:2092-2100, attachments.ts:234-244]
  *   session.cancel  {sessionId} → ack                    [App.tsx:2155]
  *   session.history {sessionId, beforeSeq?, maxMessages?} → HistoryPage
@@ -154,8 +156,229 @@
   var STOP_ICON_URI = 'url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\''
     + ' viewBox=\'0 0 24 24\' fill=\'%23ffffff\'>'
     + '<rect x=\'6\' y=\'6\' width=\'12\' height=\'12\' rx=\'2\'/></svg>")';
+  /** The composer's icon-only 「添加图片」 button (picture glyph). */
+  var ADD_IMAGE_ICON_URI = 'url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\''
+    + ' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%234d6bfe\' stroke-width=\'2\''
+    + ' stroke-linecap=\'round\' stroke-linejoin=\'round\'>'
+    + '<rect x=\'3\' y=\'3\' width=\'18\' height=\'18\' rx=\'2\'/>'
+    + '<circle cx=\'8.5\' cy=\'8.5\' r=\'1.5\'/>'
+    + '<path d=\'M21 15l-5-5L5 21\'/></svg>")';
   /** How long a transient status line stays on screen. */
   var STATUS_TTL_MS = 6000;
+  /** Max wait for `win.Image` to report a picked image's dimensions. */
+  var IMAGE_MEASURE_TIMEOUT_MS = 5000;
+
+  // ---------------------------------------------------------------------------
+  // Image attachments (R2): limits + wire helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Local image-attachment limits. dsh-browser reads these from a host-owned
+   * `imageLimits` projection; the rc.1 Zotero bridge exposes no such
+   * projection, so the panel carries the same numbers dsh-browser's host
+   * publishes (attachments.ts:7-14).
+   */
+  var IMAGE_LIMITS = {
+    maxImageBytes: 8 * 1024 * 1024,
+    maxImagesPerMessage: 4,
+    maxMessageImageBytes: 24 * 1024 * 1024,
+    mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+  };
+
+  /** `session.prompt` image-part media types (contract: exactly these four). */
+  function isAllowedImageMediaType(value) {
+    return typeof value === 'string'
+      && IMAGE_LIMITS.mediaTypes.indexOf(value) !== -1;
+  }
+
+  /** Upper camel extension → media type, for picker fallback sniffing. */
+  var IMAGE_EXTENSION_MEDIA_TYPES = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    webp: 'image/webp', gif: 'image/gif',
+  };
+
+  /** English fallbacks for the image STRINGS keys (never shown when localized). */
+  var IMAGE_ERROR_FALLBACKS = {
+    imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
+    imageTooLarge: 'Each image must be 8MB or smaller',
+    tooManyImages: 'Up to 4 images per message',
+    imagesTooLarge: 'Images must total 24MB or less',
+    imageDecodeFailed: 'Could not read the image; skipped',
+    imagePickerUnavailable: 'Image picker unavailable',
+    imagesAdded: 'Image added',
+  };
+
+  /**
+   * Length in bytes of a picker candidate's payload, or null when unreadable.
+   * Prefers `byteLength` (ArrayBuffer / typed-array semantics) over `length`
+   * so an `ArrayBuffer` is sized without being materialised; for a
+   * `Uint8Array` the two are identical.
+   * @param {*} bytes - Uint8Array | ArrayBuffer | binary string | array-like.
+   * @returns {number|null}
+   */
+  function byteLengthOf(bytes) {
+    try {
+      if (bytes === null || bytes === undefined) return null;
+      if (typeof bytes === 'string') return bytes.length;
+      if (typeof bytes !== 'object' && typeof bytes !== 'function') return null;
+      if (typeof bytes.byteLength === 'number' && bytes.byteLength >= 0) {
+        return bytes.byteLength;
+      }
+      if (typeof bytes.length === 'number' && bytes.length >= 0) {
+        return bytes.length;
+      }
+      return null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  /** A JS binary string (one char per byte, 0-255) → Uint8Array. */
+  function binaryStringToBytes(text) {
+    var out = new Uint8Array(text.length);
+    for (var i = 0; i < text.length; i++) out[i] = text.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  /**
+   * View the picker bytes as a Uint8Array without copying a typed array.
+   * Cross-realm safe (brand check via Object#toString), which matters because
+   * picker bytes come from the panel window while this module runs in the
+   * extension compartment.
+   * @param {*} bytes
+   * @returns {Uint8Array|null}
+   */
+  function asByteView(bytes) {
+    if (bytes === null || bytes === undefined) return null;
+    if (typeof bytes === 'string') return binaryStringToBytes(bytes);
+    try {
+      if (Object.prototype.toString.call(bytes) === '[object Uint8Array]') return bytes;
+    } catch (_error) {
+      // fall through to the array-like paths
+    }
+    try {
+      // Array-like (test fakes, Node Buffers): `length` first so a fake that
+      // only reports a large byteLength is never materialised at that size.
+      if (typeof bytes.length === 'number' && bytes.length >= 0) {
+        return new Uint8Array(bytes);
+      }
+    } catch (_error) {
+      // try ArrayBuffer
+    }
+    try {
+      if (typeof bytes.byteLength === 'number' && bytes.byteLength >= 0) {
+        return new Uint8Array(bytes);
+      }
+    } catch (_error) {
+      // unreadable
+    }
+    return null;
+  }
+
+  var BASE64_ALPHABET =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  /**
+   * Base64-encode image bytes (the `data` field of an image content part).
+   * Dependency-free and cross-realm: `btoa` is a Window method and is not
+   * guaranteed in the extension compartment. Chunked at 24576 bytes (a
+   * multiple of 3) so no chunk needs interior padding.
+   * @param {*} bytes
+   * @returns {string}
+   * @throws {Error} when the bytes cannot be viewed.
+   */
+  function bytesToBase64(bytes) {
+    var view = asByteView(bytes);
+    if (!view) throw new Error('unreadable image bytes');
+    var length = view.length;
+    if (length === 0) return '';
+    var chunks = [];
+    var chunkLength = 24576;
+    for (var offset = 0; offset < length; offset += chunkLength) {
+      var end = Math.min(offset + chunkLength, length);
+      var part = '';
+      for (var i = offset; i < end; i += 3) {
+        var b0 = view[i] & 0xff;
+        var has1 = i + 1 < end;
+        var has2 = i + 2 < end;
+        var b1 = has1 ? view[i + 1] & 0xff : 0;
+        var b2 = has2 ? view[i + 2] & 0xff : 0;
+        var bits = (b0 << 16) | (b1 << 8) | b2;
+        part += BASE64_ALPHABET[(bits >>> 18) & 63]
+          + BASE64_ALPHABET[(bits >>> 12) & 63]
+          + (has1 ? BASE64_ALPHABET[(bits >>> 6) & 63] : '=')
+          + (has2 ? BASE64_ALPHABET[bits & 63] : '=');
+      }
+      chunks.push(part);
+    }
+    return chunks.join('');
+  }
+
+  /**
+   * Extract restorable image parts from a content-block array.
+   *
+   * History/durable data is untrusted: a block is adopted only when it is an
+   * image part with an allowed `mediaType` AND a string `data` (the plan's
+   * degradation rule — no data, no image, text survives). Any thrown getter
+   * aborts the whole parse and yields no images rather than a partial,
+   * possibly hostile set.
+   * @param {*} blocks - `[{type:'text'|'image', ...}]` | string | other.
+   * @returns {Array<{mediaType: string, data: string, name?: string}>}
+   */
+  function imagesOfBlocks(blocks) {
+    try {
+      if (!Array.isArray(blocks)) return [];
+      var images = [];
+      for (var i = 0; i < blocks.length; i++) {
+        var block = blocks[i];
+        if (!block || typeof block !== 'object' || block.type !== 'image') continue;
+        var mediaType = typeof block.mediaType === 'string' ? block.mediaType : '';
+        var data = typeof block.data === 'string' ? block.data : '';
+        if (!isAllowedImageMediaType(mediaType) || data === '') continue;
+        var image = { mediaType: mediaType, data: data };
+        if (typeof block.name === 'string' && block.name !== '') image.name = block.name;
+        images.push(image);
+      }
+      return images;
+    } catch (_error) {
+      return [];
+    }
+  }
+
+  /**
+   * Cheap pre-encoding validation for one picked image (exported so the limit
+   * semantics are unit-testable without allocating image-sized payloads).
+   *
+   * @param {object} candidate - `{mediaType, bytes}` from the picker seam.
+   * @param {{count: number, bytes: number}} draft - current draft occupancy.
+   * @returns {string|null} a STRINGS error key, or null when admissible.
+   */
+  function checkPickedImage(candidate, draft) {
+    try {
+      if (!candidate || typeof candidate !== 'object') return 'imageUnsupported';
+      var mediaType = typeof candidate.mediaType === 'string'
+        ? candidate.mediaType
+        : '';
+      if (!isAllowedImageMediaType(mediaType)) return 'imageUnsupported';
+      var length = byteLengthOf(candidate.bytes);
+      if (length === null) return 'imageDecodeFailed';
+      if (length > IMAGE_LIMITS.maxImageBytes) return 'imageTooLarge';
+      var state = draft && typeof draft === 'object' ? draft : {};
+      var count = typeof state.count === 'number' && state.count >= 0
+        ? state.count
+        : 0;
+      var total = typeof state.bytes === 'number' && state.bytes >= 0
+        ? state.bytes
+        : 0;
+      if (count >= IMAGE_LIMITS.maxImagesPerMessage) return 'tooManyImages';
+      if (total + length > IMAGE_LIMITS.maxMessageImageBytes) {
+        return 'imagesTooLarge';
+      }
+      return null;
+    } catch (_error) {
+      return 'imageDecodeFailed';
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Strings
@@ -186,6 +409,16 @@
       selectionAttached: '引用的阅读器内容',
       selectionTruncated: '（已截断）',
       removeSelection: '移除引用',
+      addImage: '添加图片',
+      selectImage: '选择图片',
+      removeImage: '移除图片',
+      imagesAdded: '已添加图片',
+      imagePickerUnavailable: '图片选择器不可用',
+      imageUnsupported: '不支持的图片格式（仅 PNG/JPEG/WebP/GIF）',
+      imageTooLarge: '单张图片不能超过 8MB',
+      tooManyImages: '每条消息最多 4 张图片',
+      imagesTooLarge: '图片总计不能超过 24MB',
+      imageDecodeFailed: '图片无法读取，已跳过',
       emptyChat: '开始新对话吧',
       emptyDescription: '在阅读器中选中文字即可自动附带引用。',
       approvalUnavailable: '请在 DSH 网页界面中处理此审批',
@@ -211,6 +444,16 @@
       selectionAttached: 'Quoted reader content',
       selectionTruncated: '(truncated)',
       removeSelection: 'Remove the quote',
+      addImage: 'Add image',
+      selectImage: 'Select an image',
+      removeImage: 'Remove image',
+      imagesAdded: 'Image added',
+      imagePickerUnavailable: 'Image picker unavailable',
+      imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
+      imageTooLarge: 'Each image must be 8MB or smaller',
+      tooManyImages: 'Up to 4 images per message',
+      imagesTooLarge: 'Images must total 24MB or less',
+      imageDecodeFailed: 'Could not read the image; skipped',
       emptyChat: 'Start a new conversation',
       emptyDescription: 'Select text in the reader to attach a quote automatically.',
       approvalUnavailable: 'Handle this approval in the DSH web interface',
@@ -380,7 +623,16 @@
         ? userMessage.content
         : data.content;
       var userText = textOfBlocks(userBlocks);
-      return userText.trim() === '' ? null : { role: 'user', text: userText };
+      // The real `session.history` shape is `user/message` events, so image
+      // parts must restore here too or every post-turn history refresh would
+      // drop the thumbnails (the {role, content} spelling is handled by
+      // historyMessage). Image-only rows are kept.
+      var userImages = [];
+      try { userImages = imagesOfBlocks(userBlocks); } catch (_error) { userImages = []; }
+      if (userText.trim() === '' && userImages.length === 0) return null;
+      var userRow = { role: 'user', text: userText };
+      if (userImages.length > 0) userRow.images = userImages;
+      return userRow;
     }
 
     if (event.type === 'assistant/message') {
@@ -927,6 +1179,53 @@
     '  background: transparent; color: var(--ink);',
     '}',
     '.dsh-ui-input:disabled { background: transparent; color: var(--faint); }',
+    // -- image attachments (R2) --------------------------------------------
+    // The 添加图片 control: icon-only like the send button, but quiet
+    // (transparent surface, blue glyph) so it reads as a secondary action.
+    '.dsh-ui-image-button {',
+    '  -moz-appearance: none; appearance: none;',
+    '  cursor: pointer; padding: 0; margin-left: 5px;',
+    '  width: 32px; height: 32px; min-width: 32px; min-height: 32px;',
+    '  flex: 0 0 auto; border-radius: 8px;',
+    '  background-color: transparent; border: 1px solid var(--line);',
+    '  background-repeat: no-repeat; background-position: center;',
+    '  background-size: 17px 17px;',
+    '  background-image: ' + ADD_IMAGE_ICON_URI + ';',
+    '}',
+    '.dsh-ui-image-button:hover:not(:disabled) {',
+    '  background-color: var(--blue-wash); border-color: var(--blue-line);',
+    '}',
+    '.dsh-ui-image-button:disabled { opacity: 0.4; cursor: default; }',
+    // Draft chips: quote-chip DNA (blue wash, hairline, pill-ish) plus the
+    // × dismiss. `max-height: 48px` is the geometry budget the plan names.
+    '.dsh-ui-image-bar { padding: 4px 10px 0 10px; }',
+    '.dsh-ui-image-strip {',
+    '  flex-wrap: wrap; gap: 6px; align-items: center;',
+    '}',
+    '.dsh-ui-image-chip {',
+    '  align-items: center;',
+    '  border: 1px solid var(--blue-line); border-radius: 10px;',
+    '  background-color: var(--blue-wash); padding: 3px 4px;',
+    '  box-shadow: 0 1px 3px rgba(23, 32, 51, 0.05);',
+    '}',
+    '.dsh-ui-image-thumb {',
+    '  height: auto; width: auto;',
+    '  max-height: 48px; max-width: 110px;',
+    '  border-radius: 6px; background-color: var(--surface);',
+    '}',
+    '.dsh-ui-image-dismiss {',
+    '  -moz-appearance: none; appearance: none;',
+    '  background: transparent; border: 0; border-radius: 50%;',
+    '  color: var(--blue-ink); cursor: pointer; font-size: 12px;',
+    '  width: 15px; height: 15px; min-width: 15px; min-height: 15px;',
+    '  margin-left: 4px; padding: 0; line-height: 1;',
+    '}',
+    '.dsh-ui-image-dismiss:hover { background-color: #dfe6ff; }',
+    // Transcript thumbnails: same chip vocabulary, a roomier preview.
+    '.dsh-ui-image-strip-bubble { margin-top: 6px; }',
+    '.dsh-ui-image-strip-bubble .dsh-ui-image-thumb {',
+    '  max-height: 140px; max-width: 220px;',
+    '}',
   ].join('\n');
 
   /**
@@ -1162,6 +1461,18 @@
    * @param {Function} [options.subscribeBridgeState] - optional
    *   `(listener) => unsubscribe`; when absent we fall back to
    *   `bridgeClient.onStateChange` if that seam exists.
+   * @param {object} [options.win] - the panel's window (defaults to
+   *   `document.defaultView`). Supplies `Image` for dimension measurement and,
+   *   with the built-in picker, the XPCOM file picker owner. The bootstrap
+   *   does not pass it: the panel document IS the Zotero main window's.
+   * @param {Function} [options.pickImages] - sandbox seam for R2's file
+   *   picker: `() => Promise<Array<{name: string, mediaType: string,
+   *   bytes: Uint8Array|ArrayBuffer|array-like}>>`. Bootstrap does not inject
+   *   one, so panel-ui falls back to the built-in XUL `nsIFilePicker`
+   *   implementation; tests inject a controllable fake here.
+   * @param {Function} [options.measureImage] - optional dimension-measurement
+   *   override `(dataUri) => Promise<{width: number, height: number}>`; the
+   *   default uses `new win.Image()` + a `data:` URI `onload` with a timeout.
    * @returns {{render: Function, dispose: Function,
    *            getCurrentSessionId: Function, setBridgeState: Function,
    *            getElements: Function}}
@@ -1200,6 +1511,27 @@
     var clearTimeoutImpl = opts.clearTimeoutImpl
       || (root && typeof root.clearTimeout === 'function' ? root.clearTimeout : undefined)
       || (typeof clearTimeout === 'function' ? clearTimeout : undefined);
+
+    // -- R2 image-attachment seams ------------------------------------------
+    /** The panel's window (Zotero main window behind `document`). */
+    var win = opts.win !== undefined
+      ? opts.win
+      : (document && document.defaultView ? document.defaultView : null);
+    /** True when the caller injected its own picker (bootstrap does not). */
+    var injectedPicker = typeof opts.pickImages === 'function';
+    /**
+     * `() => Promise<[{name, mediaType, bytes}]>`; built-in XUL picker when
+     * no seam was injected. Cleared by dispose().
+     */
+    var pickImages = injectedPicker ? opts.pickImages : defaultPickImages;
+    /** Measurement override; the default uses `new win.Image()`. */
+    var measureImage = typeof opts.measureImage === 'function'
+      ? opts.measureImage
+      : measureImageWithWin;
+    /** A pick is already running (the native dialog is modal). */
+    var picking = false;
+    /** In-flight `win.Image` measurements, rejected by dispose(). */
+    var pendingMeasures = [];
 
     // Locale table first, then caller overrides (bootstrap may pass the menu
     // strings table, which lacks the chat-specific keys).
@@ -1261,6 +1593,13 @@
      */
     var pendingSelection = null;   // {title, quote, truncated} | null
     var lastReaderSelection = '';
+    /**
+     * Draft image attachments awaiting send (dsh-browser's `DraftImage`):
+     * `{id, mediaType, data, name, width, height, bytes}` where `data` is the
+     * base64 payload that travels in the image content part.
+     */
+    var draftImages = [];
+    var imageSeq = 0;
     /** poll loop bookkeeping */
     var selectionPollTimer = null;
     var selectionPolling = false;
@@ -1299,6 +1638,10 @@
     var quoteBarEl = null;
     var composerEl = null;
     var inputEl = null;
+    /** draft-image chip bar (collapsed while the draft is empty) */
+    var imageBarEl = null;
+    /** composer's icon-only 添加图片 button */
+    var imageButtonEl = null;
     var sendEl = null;
 
     // -- logging helpers -----------------------------------------------------
@@ -1441,6 +1784,488 @@
       var node = htmlNode('div', className);
       node.textContent = text;
       return node;
+    }
+
+    // -- image attachments (R2) ---------------------------------------------
+
+    /** Localized text for one image error key. */
+    function imageErrorText(key) {
+      var fallback = IMAGE_ERROR_FALLBACKS[key] || String(key);
+      return stringFrom(key, fallback);
+    }
+
+    /**
+     * Locate the XPCOM classes/interfaces for `nsIFilePicker`.
+     *
+     * The panel document is the Zotero main window, whose chrome global owns
+     * `Components`; the subscript's own compartment (bootstrap's, on the
+     * loader builds that share it) is the fallback. Never throws — a null
+     * result means "no picker", which the caller reports as a status.
+     * @returns {{Ci: object, Cc: object}|null}
+     */
+    function xpcom() {
+      try {
+        if (win && win.Components && win.Components.interfaces
+            && win.Components.classes) {
+          return { Ci: win.Components.interfaces, Cc: win.Components.classes };
+        }
+      } catch (_error) {
+        // a torn-down window offers no picker
+      }
+      try {
+        if (typeof Components !== 'undefined' && Components
+            && Components.interfaces && Components.classes) {
+          return { Ci: Components.interfaces, Cc: Components.classes };
+        }
+      } catch (_error) {
+        // `typeof` above already guarantees no ReferenceError
+      }
+      return null;
+    }
+
+    /** Whether a click can open a picker (injected seam counts as available). */
+    function pickerAvailable() {
+      if (disposed) return false;
+      if (injectedPicker) return true;
+      return !!win && xpcom() !== null;
+    }
+
+    /**
+     * Read one picked nsIFile as bytes. `IOUtils.read` first (the API
+     * bootstrap.js itself proves present), then `Zotero.File` from the panel
+     * window (verified in Zotero 10's xpcom/file.js: accepts path | nsIFile
+     * | file URI). The returned Uint8Array may be cross-realm; the base64
+     * helpers are brand-check based and handle that.
+     * @param {object} file - nsIFile from the picker.
+     * @returns {Promise<Uint8Array>}
+     */
+    async function readFileBytes(file) {
+      if (!file) throw new Error('no picked file');
+      var io = null;
+      try {
+        if (win && win.IOUtils && typeof win.IOUtils.read === 'function') {
+          io = win.IOUtils;
+        }
+      } catch (_error) {
+        io = null;
+      }
+      if (!io) {
+        try {
+          if (typeof IOUtils !== 'undefined' && IOUtils
+              && typeof IOUtils.read === 'function') {
+            io = IOUtils;
+          }
+        } catch (_error) {
+          io = null;
+        }
+      }
+      if (io) {
+        var path = typeof file.path === 'string' ? file.path : '';
+        if (path === '') throw new Error('picked file has no path');
+        return await io.read(path);
+      }
+      var zoteroFile = null;
+      try {
+        if (win && win.Zotero && win.Zotero.File) zoteroFile = win.Zotero.File;
+      } catch (_error) {
+        zoteroFile = null;
+      }
+      if (zoteroFile
+          && typeof zoteroFile.getBinaryContentsAsync === 'function') {
+        var binary = await zoteroFile.getBinaryContentsAsync(file);
+        return binaryStringToBytes(
+          typeof binary === 'string' ? binary : String(binary),
+        );
+      }
+      throw new Error('no file-reading API available');
+    }
+
+    /**
+     * Media type for a picked file: magic bytes first (authoritative), then
+     * the file extension. An empty result is rejected later as
+     * `imageUnsupported` — the picker's image filter admits bmp/svg/etc.
+     * @param {object} file - nsIFile.
+     * @param {*} bytes - file bytes.
+     * @returns {string} a media type, or `''`.
+     */
+    function mediaTypeForPickedFile(file, bytes) {
+      var view = null;
+      try { view = asByteView(bytes); } catch (_error) { view = null; }
+      try {
+        if (view && view.length >= 12
+            && view[0] === 0x52 && view[1] === 0x49 && view[2] === 0x46
+            && view[3] === 0x46 && view[8] === 0x57 && view[9] === 0x45
+            && view[10] === 0x42 && view[11] === 0x50) {
+          return 'image/webp';
+        }
+      } catch (_error) { /* unreadable prefix */ }
+      try {
+        if (view && view.length >= 4
+            && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e
+            && view[3] === 0x47) {
+          return 'image/png';
+        }
+        if (view && view.length >= 3
+            && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff) {
+          return 'image/jpeg';
+        }
+        if (view && view.length >= 3
+            && view[0] === 0x47 && view[1] === 0x49 && view[2] === 0x46) {
+          return 'image/gif';
+        }
+      } catch (_error) { /* unreadable prefix */ }
+      try {
+        var leaf = file && typeof file.leafName === 'string'
+          ? file.leafName
+          : '';
+        var dot = leaf.lastIndexOf('.');
+        if (dot !== -1) {
+          var byExtension = IMAGE_EXTENSION_MEDIA_TYPES[
+            leaf.slice(dot + 1).toLowerCase()
+          ];
+          if (byExtension) return byExtension;
+        }
+      } catch (_error) { /* no extension */ }
+      return '';
+    }
+
+    /**
+     * Built-in file picker: XUL `nsIFilePicker` (mode open, image filter).
+     *
+     * Resolves `[]` on cancel (and when no picker exists — the caller gates
+     * that case with a status first), rejects on a genuine read/open error so
+     * the caller can report it. Reading the picked file happens in the open
+     * callback; the dialog itself is modal, so the panel cannot race it.
+     * @returns {Promise<Array<{name: string, mediaType: string, bytes: *}>>}
+     */
+    function defaultPickImages() {
+      return new Promise(function (resolve, reject) {
+        var api = xpcom();
+        if (api === null || !win) {
+          resolve([]);
+          return;
+        }
+        var Ci = api.Ci;
+        var Cc = api.Cc;
+        var picker;
+        try {
+          picker = Cc['@mozilla.org/filepicker;1']
+            .createInstance(Ci.nsIFilePicker);
+          picker.init(win,
+            stringFrom('selectImage', 'Select an image'),
+            Ci.nsIFilePicker.modeOpen);
+          picker.appendFilters(Ci.nsIFilePicker.filterImages);
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        try {
+          picker.open(function (result) {
+            void (async function () {
+              try {
+                if (result !== Ci.nsIFilePicker.returnOK
+                    && result !== Ci.nsIFilePicker.returnReplace) {
+                  resolve([]);
+                  return;
+                }
+                var file = picker.file;
+                if (!file) {
+                  resolve([]);
+                  return;
+                }
+                var bytes = await readFileBytes(file);
+                resolve([{
+                  name: typeof file.leafName === 'string' ? file.leafName : '',
+                  mediaType: mediaTypeForPickedFile(file, bytes),
+                  bytes: bytes,
+                }]);
+              } catch (error) {
+                reject(error);
+              }
+            })();
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    }
+
+    /**
+     * Default dimension measurement: `new win.Image()` plus a `data:` URI
+     * `onload` (the mechanism dsh-browser's whale proved usable here), with a
+     * timeout so a decoder that never settles cannot hang the pick. Rejects
+     * when the window has no `Image`; {@link measureImageSafe} turns any
+     * rejection into a "skip this image" outcome.
+     * @param {string} dataUri - `data:<mediaType>;base64,<data>`.
+     * @returns {Promise<{width: number, height: number}>}
+     */
+    function measureImageWithWin(dataUri) {
+      return new Promise(function (resolve, reject) {
+        var Constructor = null;
+        try {
+          if (win && typeof win.Image === 'function') Constructor = win.Image;
+        } catch (_error) {
+          Constructor = null;
+        }
+        if (Constructor === null) {
+          reject(new Error('no Image constructor'));
+          return;
+        }
+        var settled = false;
+        var timer = null;
+        var img = null;
+        function cleanup() {
+          if (timer !== null && typeof clearTimeoutImpl === 'function') {
+            try { clearTimeoutImpl(timer); } catch (_error) { /* fired */ }
+          }
+          timer = null;
+          var index = pendingMeasures.indexOf(cancel);
+          if (index !== -1) pendingMeasures.splice(index, 1);
+          if (img) {
+            try { img.onload = null; img.onerror = null; } catch (_error) {}
+          }
+        }
+        function settle(error, size) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (error) reject(error);
+          else resolve(size);
+        }
+        /** dispose() hook: rejects an in-flight measurement. */
+        function cancel() { settle(new Error('measurement cancelled')); }
+        pendingMeasures.push(cancel);
+        try {
+          img = new Constructor();
+          img.onload = function () {
+            var width = Number(img.naturalWidth || img.width || 0);
+            var height = Number(img.naturalHeight || img.height || 0);
+            if (!(width > 0) || !(height > 0)) {
+              settle(new Error('image reports no size'));
+              return;
+            }
+            settle(null, { width: Math.round(width), height: Math.round(height) });
+          };
+          img.onerror = function () { settle(new Error('image decode failed')); };
+          if (typeof setTimeoutImpl === 'function') {
+            timer = setTimeoutImpl(
+              function () { settle(new Error('image decode timed out')); },
+              IMAGE_MEASURE_TIMEOUT_MS,
+            );
+          }
+          img.src = dataUri;
+        } catch (error) {
+          settle(error);
+        }
+      });
+    }
+
+    /**
+     * Measure defensively: never throws, never resolves a non-positive size.
+     * Timeout / decode failure / missing `win.Image` all yield null → the
+     * caller skips that image and keeps the panel alive.
+     * @param {string} dataUri
+     * @returns {Promise<{width: number, height: number}|null>}
+     */
+    async function measureImageSafe(dataUri) {
+      try {
+        var value = await measureImage(dataUri);
+        if (!value || typeof value !== 'object') return null;
+        var width = Math.round(Number(value.width));
+        var height = Math.round(Number(value.height));
+        if (!(width > 0) || !(height > 0)) return null;
+        return { width: width, height: height };
+      } catch (_error) {
+        return null;
+      }
+    }
+
+    /** Total bytes already occupying the draft (for the 24MB message cap). */
+    function draftBytes() {
+      var total = 0;
+      for (var i = 0; i < draftImages.length; i++) {
+        total += typeof draftImages[i].bytes === 'number'
+          ? draftImages[i].bytes
+          : 0;
+      }
+      return total;
+    }
+
+    /**
+     * Validate, encode and measure one picker candidate into the draft.
+     * @param {object} picked - `{name, mediaType, bytes}`.
+     * @returns {Promise<string|null>} localized error text, or null on success.
+     */
+    async function acceptDraftImage(picked) {
+      var errorKey = checkPickedImage(picked, {
+        count: draftImages.length,
+        bytes: draftBytes(),
+      });
+      if (errorKey !== null) return imageErrorText(errorKey);
+      try {
+        var mediaType = String(picked.mediaType);
+        var data = bytesToBase64(picked.bytes);
+        if (data === '') return imageErrorText('imageDecodeFailed');
+        var dataUri = 'data:' + mediaType + ';base64,' + data;
+        var size = await measureImageSafe(dataUri);
+        if (size === null) return imageErrorText('imageDecodeFailed');
+        draftImages.push({
+          id: 'img-' + String(++imageSeq),
+          mediaType: mediaType,
+          data: data,
+          name: typeof picked.name === 'string' ? picked.name : '',
+          width: size.width,
+          height: size.height,
+          bytes: byteLengthOf(picked.bytes) || 0,
+        });
+        return null;
+      } catch (error) {
+        panelLog('dsh-zotero panel: image intake failed: ' + messageOf(error));
+        return imageErrorText('imageDecodeFailed');
+      }
+    }
+
+    /** Remove one draft image by id and redraw the chip bar. */
+    function removeDraftImage(id) {
+      var next = [];
+      for (var i = 0; i < draftImages.length; i++) {
+        if (draftImages[i].id !== id) next.push(draftImages[i]);
+      }
+      if (next.length === draftImages.length) return;
+      draftImages = next;
+      renderDraftImages();
+    }
+
+    /**
+     * Append one thumbnail chip: `<image>` preview plus an optional ×
+     * (draft only — transcript images are display-only). The chip styling
+     * echoes the quote chip so both attachment flavours read as one system.
+     * @param {object} strip - parent strip node.
+     * @param {object} image - `{mediaType, data, name?, id?}`.
+     * @param {Function|null} onRemove - `(id) => void`, or null.
+     * @returns {void}
+     */
+    function appendImageChip(strip, image, onRemove) {
+      if (!image || typeof image !== 'object') return;
+      var mediaType = typeof image.mediaType === 'string'
+        ? image.mediaType
+        : '';
+      var data = typeof image.data === 'string' ? image.data : '';
+      // Data URIs need no protocol registration; only the four contract
+      // media types are ever rendered, so a hostile history entry cannot
+      // become an arbitrary-URI image.
+      if (!isAllowedImageMediaType(mediaType) || data === '') return;
+      var name = typeof image.name === 'string' ? image.name : '';
+      var tooltip = name !== '' ? name : mediaType;
+      var chip = xulNode('hbox', 'dsh-ui-image-chip');
+      chip.setAttribute('align', 'center');
+      try { chip.setAttribute('tooltiptext', tooltip); } catch (_error) {}
+      var thumb = xulNode('image', 'dsh-ui-image-thumb');
+      thumb.setAttribute('src', 'data:' + mediaType + ';base64,' + data);
+      try { thumb.setAttribute('tooltiptext', tooltip); } catch (_error) {}
+      chip.appendChild(thumb);
+      if (typeof onRemove === 'function' && image.id !== undefined) {
+        var dismiss = xulNode('button', 'dsh-ui-image-dismiss');
+        dismiss.setAttribute('label', '×');
+        dismiss.setAttribute('tooltiptext',
+          stringFrom('removeImage', 'Remove image'));
+        // Per-activation scope: `var dismiss` is shared by the loop, so the
+        // handler must capture this iteration's node explicitly. `command` is
+        // the XUL-activation seam; `click` covers XHTML-activation hosts.
+        (function (target, key) {
+          var handler = function () { onRemove(key); };
+          listen(target, 'command', handler);
+          listen(target, 'click', handler);
+        })(dismiss, image.id);
+        chip.appendChild(dismiss);
+      }
+      strip.appendChild(chip);
+    }
+
+    /**
+     * Build a thumbnail strip for one set of images.
+     * @param {Array} images - `{mediaType, data, name?, id?}` rows.
+     * @param {Function|null} onRemove - draft dismissal, or null for display.
+     * @param {string} [extraClass] - e.g. `dsh-ui-image-strip-bubble`.
+     * @returns {object} the strip node.
+     */
+    function buildImageStrip(images, onRemove, extraClass) {
+      var className = 'dsh-ui-image-strip'
+        + (typeof extraClass === 'string' && extraClass !== ''
+          ? ' ' + extraClass
+          : '');
+      var strip = xulNode('hbox', className);
+      strip.setAttribute('align', 'center');
+      if (Array.isArray(images)) {
+        for (var i = 0; i < images.length; i++) {
+          appendImageChip(strip, images[i], onRemove);
+        }
+      }
+      return strip;
+    }
+
+    /**
+     * Re-render the composer's draft chip bar. Collapsed while the draft is
+     * empty (same lifecycle as the pending-quote card).
+     * @returns {void}
+     */
+    function renderDraftImages() {
+      if (!imageBarEl) return;
+      try {
+        imageBarEl.replaceChildren();
+        if (draftImages.length === 0) {
+          imageBarEl.setAttribute('collapsed', 'true');
+          return;
+        }
+        imageBarEl.removeAttribute('collapsed');
+        imageBarEl.appendChild(buildImageStrip(draftImages, removeDraftImage));
+      } catch (error) {
+        panelLog('dsh-zotero panel: image chip render failed: '
+          + messageOf(error));
+      }
+    }
+
+    /**
+     * 「添加图片」 click path: availability → picker seam → per-image
+     * validation/encode/measure → chip redraw + status.
+     *
+     * Reports a status instead of throwing when no picker exists (bootstrap
+     * injects no seam and a non-Zotero host may expose no XPCOM picker), and
+     * after a rejected pick so a file-read failure is visible, not silent.
+     * @returns {Promise<void>}
+     */
+    async function pickImagesIntoDraft() {
+      if (disposed || picking) return;
+      if (!pickerAvailable()) {
+        setStatus(imageErrorText('imagePickerUnavailable'));
+        return;
+      }
+      picking = true;
+      try {
+        var picked;
+        try {
+          picked = await pickImages();
+        } catch (error) {
+          if (disposed) return;
+          panelLog('dsh-zotero panel: image picker failed: ' + messageOf(error));
+          setStatus(imageErrorText('imageDecodeFailed'));
+          return;
+        }
+        if (disposed || !Array.isArray(picked) || picked.length === 0) return;
+        var firstError = null;
+        var added = 0;
+        for (var i = 0; i < picked.length; i++) {
+          var outcome = await acceptDraftImage(picked[i]);
+          if (outcome === null) added += 1;
+          else if (firstError === null) firstError = outcome;
+        }
+        if (disposed) return;
+        renderDraftImages();
+        if (firstError !== null) setStatus(firstError);
+        else if (added > 0) setStatus(imageErrorText('imagesAdded'));
+      } finally {
+        picking = false;
+      }
     }
 
     // -- status line ---------------------------------------------------------
@@ -1656,6 +2481,13 @@
           // best effort
         }
       }
+      if (imageButtonEl) {
+        try {
+          imageButtonEl.disabled = !ready;
+        } catch (_error) {
+          // best effort
+        }
+      }
       if (sendEl) {
         try {
           sendEl.disabled = !ready;
@@ -1714,6 +2546,9 @@
         // what makes a resumed session render the quote again).
         var attached = null;
         try { attached = splitSelectionMessage(message.text); } catch (_error) { attached = null; }
+        // Images ride alongside the quote (quote + image coexist in one row);
+        // each image is a data-URI thumbnail, no protocol registration.
+        var hasImages = Array.isArray(message.images) && message.images.length > 0;
         if (attached !== null) {
           bubble.appendChild(buildQuoteCard(
             attached.selection,
@@ -1726,9 +2561,17 @@
             ownWords.textContent = attached.message;
             bubble.appendChild(ownWords);
           }
+          if (hasImages) {
+            bubble.appendChild(buildImageStrip(
+              message.images, null, 'dsh-ui-image-strip-bubble'));
+          }
           return;
         }
         bubble.appendChild(document.createTextNode(message.text));
+        if (hasImages) {
+          bubble.appendChild(buildImageStrip(
+            message.images, null, 'dsh-ui-image-strip-bubble'));
+        }
         return;
       }
       try {
@@ -1785,9 +2628,17 @@
       scrollToBottom();
     }
 
-    /** Append a message to the model and redraw the transcript. */
-    function appendMessage(role, text) {
-      messages.push({ role: role, text: text });
+    /**
+     * Append a message to the model and redraw the transcript.
+     * @param {string} role - `user` | `assistant`.
+     * @param {string} text - display text.
+     * @param {Array} [images] - optional `[{mediaType, data, name?}]` rows.
+     * @returns {number} the new row index.
+     */
+    function appendMessage(role, text, images) {
+      var row = { role: role, text: text };
+      if (Array.isArray(images) && images.length > 0) row.images = images;
+      messages.push(row);
       renderAllMessages();
       return messages.length - 1;
     }
@@ -2004,8 +2855,15 @@
         var content = entry.content !== undefined
           ? entry.content
           : (entry.text !== undefined ? entry.text : '');
+        // Image parts restore only when `data` survived persistence; a row
+        // with images but no text is still a message (image-only send).
+        var restoredImages = [];
+        try { restoredImages = imagesOfBlocks(content); } catch (_error) { restoredImages = []; }
         var roleText = textOfBlocks(content);
-        return roleText.trim() === '' ? null : { role: role, text: roleText };
+        if (roleText.trim() === '' && restoredImages.length === 0) return null;
+        var roleRow = { role: role, text: roleText };
+        if (restoredImages.length > 0) roleRow.images = restoredImages;
+        return roleRow;
       }
 
       // `{kind:'user'|'assistant', text}`.
@@ -2055,7 +2913,11 @@
           setCurrentTitle(message.title);
           continue;
         }
-        next.push({ role: message.role, text: message.text });
+        var historyRow = { role: message.role, text: message.text };
+        if (Array.isArray(message.images) && message.images.length > 0) {
+          historyRow.images = message.images;
+        }
+        next.push(historyRow);
       }
       messages = next;
       messageNodes = [];
@@ -2226,7 +3088,11 @@
      * Send the composer text, with the pending reader quote attached when one
      * is staged (dsh-browser behaviour): the stored/sent text is the nonce-
      * fenced quote block plus the user's own words, while the transcript
-     * renders the quote card instead of that fence.
+     * renders the quote card instead of that fence. Draft images travel as
+     * inline image content parts AFTER the text part (contract order).
+     *
+     * An image-only draft (no typed words, no quote) is sendable: the text
+     * part may be the empty string as long as content is non-empty.
      */
     async function send() {
       if (disposed) return;
@@ -2236,7 +3102,8 @@
         return;
       }
       var own = composerText();
-      if (own.trim() === '' && pendingSelection === null) return;
+      var hasImages = draftImages.length > 0;
+      if (own.trim() === '' && pendingSelection === null && !hasImages) return;
       var sessionId = currentSessionId;
       if (sessionId === null) {
         setStatus(stringFrom('noSession', 'No session available'));
@@ -2248,12 +3115,36 @@
         ? own
         : composeSelectionMessage(pendingSelection, own);
 
+      // Prompt content: text part FIRST, then one image part per draft image.
+      // The transcript rows drop `type` (they are `{mediaType, data, name}`).
+      var images = [];
+      for (var d = 0; d < draftImages.length; d++) {
+        images.push({
+          mediaType: draftImages[d].mediaType,
+          data: draftImages[d].data,
+          name: draftImages[d].name,
+        });
+      }
+      var content = [{ type: 'text', text: text }];
+      for (var i = 0; i < images.length; i++) {
+        content.push({
+          type: 'image',
+          mediaType: images[i].mediaType,
+          data: images[i].data,
+          name: images[i].name,
+        });
+      }
+
       // Optimistic user bubble first so the UI answers instantly; the quote
-      // is consumed by this send (a later selection starts fresh).
-      appendMessage('user', text);
+      // is consumed by this send (a later selection starts fresh), and the
+      // images move from the draft into that bubble exactly like the typed
+      // text — clearing them optimistically mirrors the composer clear.
+      appendMessage('user', text, images);
       setComposerText('');
       pendingSelection = null;
       renderQuoteCard();
+      draftImages = [];
+      renderDraftImages();
       running = true;
       updateComposerState();
 
@@ -2261,7 +3152,7 @@
         await rpc('session.prompt', {
           sessionId: sessionId,
           mode: 'queue',
-          content: [{ type: 'text', text: text }],
+          content: content,
         });
       } catch (error) {
         if (disposed) return;
@@ -2824,7 +3715,7 @@
         // duplicate it. A genuinely new user message still appends.
         var last = messages[messages.length - 1];
         if (last && last.role === 'user' && last.text === row.text) return;
-        appendMessage('user', row.text);
+        appendMessage('user', row.text, row.images);
         return;
       }
 
@@ -3023,8 +3914,13 @@
       quoteBarEl = xulNode('vbox', 'dsh-ui-quote-bar');
       quoteBarEl.setAttribute('collapsed', 'true');
 
-      // 4. Composer: textarea + 发送/停止. The textarea holds only the user's
-      // own words; a reader quote lives in the card above it.
+      // 3c. Draft-image chip bar (collapsed until images are staged).
+      imageBarEl = xulNode('vbox', 'dsh-ui-image-bar');
+      imageBarEl.setAttribute('collapsed', 'true');
+
+      // 4. Composer: textarea + 添加图片 + 发送/停止. The textarea holds only
+      // the user's own words; a reader quote lives in the card above it, and
+      // staged images live as chips in the bar above that.
       composerEl = xulNode('hbox', 'dsh-ui-composer');
       composerEl.setAttribute('align', 'end');
       inputEl = htmlNode('textarea', 'dsh-ui-input');
@@ -3032,14 +3928,25 @@
       inputEl.setAttribute('placeholder',
         stringFrom('composerPlaceholder', 'Type a message…'));
       inputEl.style.flex = '1 1 auto';
+      // Icon-only (user requirement): the glyph is a CSS background-image, so
+      // it paints regardless of font inheritance; aria-label + title carry
+      // the accessible name and the tooltip.
+      imageButtonEl = htmlNode('button', 'dsh-ui-image-button');
+      try { imageButtonEl.setAttribute('type', 'button'); } catch (_error) {}
+      imageButtonEl.setAttribute('aria-label',
+        stringFrom('addImage', 'Add image'));
+      imageButtonEl.setAttribute('title', stringFrom('addImage', 'Add image'));
+      imageButtonEl.textContent = '';
       sendEl = button('dsh-ui-send', 'send', 'Send');
       composerEl.appendChild(inputEl);
+      composerEl.appendChild(imageButtonEl);
       composerEl.appendChild(sendEl);
 
       rootEl.appendChild(sessionBar);
       rootEl.appendChild(messagesEl);
       rootEl.appendChild(statusEl);
       rootEl.appendChild(quoteBarEl);
+      rootEl.appendChild(imageBarEl);
       rootEl.appendChild(composerEl);
       container.appendChild(rootEl);
 
@@ -3067,6 +3974,16 @@
           panelLog('dsh-zotero panel: session switch failed: ' + messageOf(error));
         });
       });
+      // 添加图片: `command` is the XUL-activation twin the FakeNode tests
+      // (and any host that dispatches command) use; a real XHTML button
+      // fires only `click`, so the handler never runs twice.
+      var imageButtonHandler = function () {
+        void pickImagesIntoDraft().catch(function (error) {
+          panelLog('dsh-zotero panel: image pick failed: ' + messageOf(error));
+        });
+      };
+      listen(imageButtonEl, 'click', imageButtonHandler);
+      listen(imageButtonEl, 'command', imageButtonHandler);
       var sendHandler = function () {
         var work = running ? stopTurn() : send();
         void work.catch(function (error) {
@@ -3094,6 +4011,7 @@
       // Re-apply model state to the fresh chrome.
       renderSessions();
       renderQuoteCard();
+      renderDraftImages();
       updateHeading();
       updateBanner();
       updateComposerState();
@@ -3158,8 +4076,10 @@
         empty: emptyEl,
         status: statusEl,
         quoteBar: quoteBarEl,
+        imageBar: imageBarEl,
         composer: composerEl,
         input: inputEl,
+        imageButton: imageButtonEl,
         send: sendEl,
       };
     }
@@ -3213,6 +4133,25 @@
       currentTitle = '';
       lastReaderSelection = '';
       pendingSelection = null;
+
+      // Image drafts: cancel in-flight measurements (which clears their
+      // decode-timeout timers), empty the chip DOM, and drop the picker and
+      // measurement seams so a late click can never resurrect them.
+      for (var m = 0; m < pendingMeasures.length; m++) {
+        try { pendingMeasures[m](); } catch (_error) { /* already settled */ }
+      }
+      pendingMeasures = [];
+      draftImages = [];
+      imageSeq = 0;
+      picking = false;
+      pickImages = null;
+      measureImage = null;
+      if (imageBarEl) {
+        try { imageBarEl.replaceChildren(); } catch (_error) { /* detached */ }
+        imageBarEl = null;
+      }
+      imageButtonEl = null;
+      win = null;
 
       try {
         container.replaceChildren();
@@ -3285,6 +4224,16 @@
     quotePreview: quotePreview,
     stringsForLocale: stringsForLocale,
     STRINGS: STRINGS,
+    // Image attachments (R2): limits + pure helpers, exposed so the limit
+    // semantics and history parsing are unit-testable without a live picker.
+    IMAGE_LIMITS: IMAGE_LIMITS,
+    IMAGE_ERROR_FALLBACKS: IMAGE_ERROR_FALLBACKS,
+    ADD_IMAGE_ICON_URI: ADD_IMAGE_ICON_URI,
+    isAllowedImageMediaType: isAllowedImageMediaType,
+    byteLengthOf: byteLengthOf,
+    bytesToBase64: bytesToBase64,
+    imagesOfBlocks: imagesOfBlocks,
+    checkPickedImage: checkPickedImage,
     // exposed for tests and diagnostics; not part of the bootstrap contract
     STYLE_ID: STYLE_ID,
     STATUS_TTL_MS: STATUS_TTL_MS,

@@ -567,6 +567,119 @@ function makeContextCollector(mode = 'value') {
 // Fixture
 // ---------------------------------------------------------------------------
 
+/**
+ * Fake window for R2: supplies the `Image` constructor the default
+ * dimension-measurement path uses (`new win.Image()` + data-URI onload).
+ *
+ * `mode`: 'ok' (fired onload, 64×48) | 'error' (onerror → decode failure) |
+ * 'hang' (never settles → the panel's decode-timeout timer must rescue it).
+ */
+function makeFakeWindow(mode = 'ok') {
+  class FakeImage {
+    constructor() {
+      this._src = '';
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.width = 0;
+      this.height = 0;
+      this.onload = null;
+      this.onerror = null;
+    }
+
+    set src(value) {
+      this._src = String(value);
+      queueMicrotask(() => {
+        // The panel nulls both handlers when it settles; a handler-less image
+        // is one whose measurement already ended (timer cleared).
+        if (this.onload === null && this.onerror === null) return;
+        if (mode === 'hang') return;
+        if (mode === 'error') {
+          if (this.onerror) this.onerror(new Error('decode failed'));
+          return;
+        }
+        if (!this._src.startsWith('data:image/')) {
+          if (this.onerror) this.onerror(new Error('not a data URI'));
+          return;
+        }
+        this.naturalWidth = 64;
+        this.naturalHeight = 48;
+        this.width = 64;
+        this.height = 48;
+        if (this.onload) this.onload();
+      });
+    }
+
+    get src() {
+      return this._src;
+    }
+  }
+  return { Image: FakeImage };
+}
+
+/**
+ * One picker-seam candidate.
+ *
+ * `byteLength` may be set separately from `bytes`: byteLengthOf() prefers
+ * `byteLength` (ArrayBuffer/typed-array semantics) while the base64 encoder
+ * consumes the array-like `length`, so a test can report a multi-MB payload
+ * without allocating it. Real Uint8Arrays expose the same value for both.
+ */
+function makeImageCandidate({
+  name = 'shot.png',
+  mediaType = 'image/png',
+  bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  byteLength,
+} = {}) {
+  if (byteLength === undefined) return { name, mediaType, bytes };
+  // Report `byteLength` separately so limit checks see a multi-MB payload
+  // while the array-like `length` keeps the encoded/thumbnail payload tiny.
+  // Real Uint8Arrays expose the same number for both fields.
+  const reported = { length: bytes.length, byteLength };
+  for (let i = 0; i < bytes.length; i++) reported[i] = bytes[i];
+  return { name, mediaType, bytes: reported };
+}
+
+/** Live (not cleared) fake timers of one delay. */
+function liveTimers(fixture, delay) {
+  return fixture.timers.filter(
+    (entry) => entry.delay === delay && !fixture.timerState.cleared.has(entry.id),
+  );
+}
+
+/** Fire the next live timer of one delay (measurement timeout, status, poll). */
+function fireTimer(fixture, delay) {
+  const list = liveTimers(fixture, delay);
+  assert.ok(list.length > 0, `expected a live ${delay}ms timer`);
+  const entry = fixture.timers[
+    fixture.timers.findIndex(
+      (candidate) => candidate.delay === delay
+        && !fixture.timerState.cleared.has(candidate.id),
+    )
+  ];
+  fixture.timers.splice(fixture.timers.indexOf(entry), 1);
+  entry.fn();
+}
+
+/** Draft-image chips currently rendered in the composer's chip bar. */
+function draftChips(fixture) {
+  // Transcript bubbles carry the same chip class (one visual vocabulary), so
+  // scope the query to the composer's bar to read the DRAFT only.
+  const bar = fixture.ui.getElements().imageBar;
+  return bar ? findByClass(bar, 'dsh-ui-image-chip') : [];
+}
+
+/**
+ * Stage images through the UI (button → injected picker seam → chips).
+ * @param {object} fixture - from setup().
+ * @param {Array} candidates - picker candidates.
+ * @returns {Promise<void>}
+ */
+async function stageImages(fixture, candidates) {
+  fixture.picker.files = candidates;
+  fixture.ui.getElements().imageButton.dispatch('command');
+  await flush();
+}
+
 /** Load panel-ui.js in a fresh vm context (protocol is not required). */
 function loadUi() {
   const { ns } = loadScriptContext('panel-ui.js', { protocol: false });
@@ -602,6 +715,21 @@ function setup(options = {}) {
   const contextCollector = options.contextCollector ?? makeContextCollector(options.contextMode ?? 'value');
   const persisted = options.persisted === undefined ? 's1' : options.persisted;
 
+  // R2 seams: a controllable picker fake (defaults to returning nothing, so
+  // the built-in XUL picker never opens in tests) and a window whose Image
+  // constructor drives the panel's real measurement path.
+  const picker = options.picker ?? {
+    files: [],
+    calls: 0,
+    async pickImages() {
+      picker.calls += 1;
+      return picker.files;
+    },
+  };
+  const win = options.win === undefined
+    ? makeFakeWindow(options.imageMode ?? 'ok')
+    : options.win;
+
   const strings = uiModule.stringsForLocale(options.locale ?? 'zh');
 
   const ui = uiModule.createPanelUi({
@@ -636,6 +764,11 @@ function setup(options = {}) {
       timerState.cleared.add(id);
     },
     subscribeBridgeState: options.subscribeBridgeState,
+    // R2 sandbox seams (bootstrap passes neither; setup always does).
+    win,
+    pickImages: () => picker.pickImages(),
+    // undefined → the panel's default `new win.Image()` measurement.
+    measureImage: options.measureImage,
   });
 
   return {
@@ -646,6 +779,8 @@ function setup(options = {}) {
     panelClient,
     bridgeClient,
     contextCollector,
+    picker,
+    win,
     logs,
     savedSessionIds,
     timers,
@@ -1905,4 +2040,484 @@ test('createPanelUi validates its required seams', () => {
     /document/);
   assert.throws(() => uiModule.createPanelUi({ container, document }),
     /panelClient/);
+});
+
+// ===========================================================================
+// 13. image attachments (R2)
+// ===========================================================================
+
+test('the composer gains an icon-only 添加图片 button and a collapsed chip bar', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  assert.ok(els.imageButton, 'image button exists');
+  assert.equal(els.imageButton.getAttribute('aria-label'), '添加图片');
+  assert.equal(els.imageButton.getAttribute('title'), '添加图片');
+  assert.equal(els.imageButton.textContent, '', 'icon-only: no text label');
+  assert.equal(els.imageButton.parentNode, els.composer);
+  // Composer order: input, image button, send.
+  assert.equal(els.composer.children[1], els.imageButton);
+  assert.equal(els.composer.children[2], els.send);
+
+  assert.ok(els.imageBar, 'chip bar exists');
+  assert.equal(els.imageBar.getAttribute('collapsed'), 'true', 'bar starts collapsed');
+  assert.equal(draftChips(f).length, 0);
+  assert.equal(els.imageBar.parentNode, els.root);
+
+  // The icon and the 48px geometry live in the injected stylesheet.
+  assert.ok(f.uiModule.STYLESHEET.includes('.dsh-ui-image-button'));
+  assert.ok(f.uiModule.STYLESHEET.includes('max-height: 48px'));
+});
+
+test('picking one image renders a draft chip whose thumbnail src is a data URI', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+  const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+  await stageImages(f, [makeImageCandidate({ name: 'figure.png', bytes: payload })]);
+
+  assert.equal(f.picker.calls, 1, 'the picker seam ran once');
+  const chips = draftChips(f);
+  assert.equal(chips.length, 1);
+  const thumb = oneByClass(chips[0], 'dsh-ui-image-thumb');
+  assert.equal(thumb.getAttribute('src'),
+    'data:image/png;base64,' + Buffer.from(payload).toString('base64'));
+  assert.equal(els.imageBar.getAttribute('collapsed'), null, 'bar expanded');
+  assert.ok(panelText(f.container).includes(f.strings.imagesAdded),
+    'success is reported on the status line');
+  // The successful measurement cleared its own decode-timeout timer.
+  assert.equal(liveTimers(f, 5000).length, 0, 'measurement timer cleared');
+});
+
+test('picking five images keeps four and reports tooManyImages', async () => {
+  const f = setup();
+  await f.ui.render();
+
+  await stageImages(f, [1, 2, 3, 4, 5].map((n) => makeImageCandidate({ name: `s${n}.png` })));
+
+  assert.equal(draftChips(f).length, 4, 'the fifth is refused');
+  assert.ok(panelText(f.container).includes(f.strings.tooManyImages),
+    'the cap is explained, not silent');
+});
+
+test('a single image over 8MB is refused with imageTooLarge (payload never materialised)', async () => {
+  const f = setup();
+  await f.ui.render();
+  // `{length}` only: the size check must reject before any base64/decode work.
+  const huge = { length: 9 * 1024 * 1024 };
+  assert.equal(f.uiModule.byteLengthOf(huge), 9 * 1024 * 1024);
+
+  await stageImages(f, [makeImageCandidate({ name: 'huge.png', bytes: huge })]);
+
+  assert.equal(draftChips(f).length, 0);
+  assert.ok(panelText(f.container).includes(f.strings.imageTooLarge));
+});
+
+test('an unsupported media type is refused with imageUnsupported', async () => {
+  const f = setup();
+  await f.ui.render();
+
+  await stageImages(f, [makeImageCandidate({ mediaType: 'image/bmp', name: 'x.bmp' })]);
+
+  assert.equal(draftChips(f).length, 0);
+  assert.ok(panelText(f.container).includes(f.strings.imageUnsupported));
+});
+
+test('a batch whose total exceeds 24MB keeps the admissible prefix and reports imagesTooLarge', async () => {
+  const f = setup();
+  await f.ui.render();
+  const sevenMb = 7 * 1024 * 1024;
+  // Each image is individually under 8MB and the count stays ≤4; only the
+  // 24MB message cap stops the fourth. `byteLength` reports the payload size
+  // without allocating it (see makeImageCandidate).
+  await stageImages(f, [1, 2, 3, 4].map((n) => makeImageCandidate({
+    name: `big${n}.png`,
+    byteLength: sevenMb,
+  })));
+
+  assert.equal(draftChips(f).length, 3, 'three 7MB images fit under 24MB');
+  assert.ok(panelText(f.container).includes(f.strings.imagesTooLarge));
+});
+
+test('the chip × removes the draft image and the removed image is not sent', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  await stageImages(f, [makeImageCandidate({ name: 'drop.png' })]);
+  assert.equal(draftChips(f).length, 1);
+  const dismiss = oneByClass(draftChips(f)[0], 'dsh-ui-image-dismiss');
+  assert.equal(dismiss.getAttribute('tooltiptext'), f.strings.removeImage);
+  dismiss.dispatch('command');
+
+  assert.equal(draftChips(f).length, 0, 'chip gone');
+  assert.equal(els.imageBar.getAttribute('collapsed'), 'true');
+
+  els.input.value = 'words only';
+  els.send.dispatch('command');
+  await flush();
+  const content = callsWith(f, 'session.prompt')[0].payload.content;
+  assert.deepEqual(content, [{ type: 'text', text: 'words only' }],
+    'the dismissed image must not ride along');
+});
+
+test('sending with an image puts the text part first and leaves sessionId/mode unchanged', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+  const payload = new Uint8Array([1, 2, 3]);
+
+  await stageImages(f, [makeImageCandidate({ name: 'figure.png', bytes: payload })]);
+  f.panelClient.calls.length = 0; // observe only this send
+  els.input.value = 'look at this';
+  els.send.dispatch('command');
+  await flush();
+
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1);
+  assert.deepEqual(prompt[0].payload, {
+    sessionId: 's1',
+    mode: 'queue',
+    content: [
+      { type: 'text', text: 'look at this' },
+      {
+        type: 'image',
+        mediaType: 'image/png',
+        data: Buffer.from(payload).toString('base64'),
+        name: 'figure.png',
+      },
+    ],
+  });
+  assert.equal(prompt[0].payload.content[0].type, 'text', 'text part is first');
+  assert.equal(prompt[0].payload.content[1].type, 'image');
+});
+
+test('an image-only message (no typed text) still sends with an empty text part', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  await stageImages(f, [makeImageCandidate({ name: 'only.png' })]);
+  assert.equal(els.input.value, '');
+  els.send.dispatch('command');
+  await flush();
+
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1, 'image-only draft is sendable');
+  assert.deepEqual(prompt[0].payload.content, [
+    { type: 'text', text: '' },
+    {
+      type: 'image',
+      mediaType: 'image/png',
+      data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+      name: 'only.png',
+    },
+  ]);
+});
+
+test('sending clears the draft and collapses the chip bar', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  await stageImages(f, [
+    makeImageCandidate({ name: 'a.png' }),
+    makeImageCandidate({ name: 'b.png' }),
+  ]);
+  assert.equal(draftChips(f).length, 2);
+
+  els.input.value = 'two images';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(draftChips(f).length, 0, 'draft emptied');
+  assert.equal(els.imageBar.getAttribute('collapsed'), 'true', 'chip bar collapsed');
+  assert.equal(callsWith(f, 'session.prompt').length, 1);
+});
+
+test('the sent user bubble renders the attached image thumbnail', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+  const payload = new Uint8Array([9, 9, 9]);
+
+  await stageImages(f, [makeImageCandidate({ name: 'in-bubble.png', bytes: payload })]);
+  els.input.value = 'caption';
+  els.send.dispatch('command');
+  await flush();
+
+  const bubble = oneByClass(els.messages, 'dsh-ui-bubble-user');
+  assert.ok(bubble.textContent.includes('caption'));
+  assert.equal(oneByClass(bubble, 'dsh-ui-image-thumb').getAttribute('src'),
+    'data:image/png;base64,' + Buffer.from(payload).toString('base64'));
+  // Transcript thumbnails are display-only: no ×.
+  assert.equal(findByClass(bubble, 'dsh-ui-image-dismiss').length, 0);
+});
+
+test('session.history {role, content} image parts restore into the user bubble', async () => {
+  const data = Buffer.from([1, 2, 3, 4]).toString('base64');
+  const script = (method, payload) => {
+    if (method === 'session.history') {
+      return [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'a caption' },
+          { type: 'image', mediaType: 'image/png', data, name: 'restored.png' },
+        ],
+      }];
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  await flush();
+
+  const bubble = oneByClass(f.container, 'dsh-ui-bubble-user');
+  assert.ok(bubble.textContent.includes('a caption'));
+  assert.equal(oneByClass(bubble, 'dsh-ui-image-thumb').getAttribute('src'),
+    'data:image/png;base64,' + data);
+  f.ui.dispose();
+});
+
+test('event-shaped history (user/message) also restores image parts', async () => {
+  // This is the REAL session.history shape ({events:[{event}]}); without it
+  // every post-turn history refresh would drop the thumbnails.
+  const data = Buffer.from([7, 7, 7]).toString('base64');
+  const script = (method, payload) => {
+    if (method === 'session.history') {
+      return {
+        events: [{
+          event: {
+            type: 'user/message',
+            seq: 1,
+            data: {
+              message: {
+                source: { kind: 'user' },
+                content: [
+                  { type: 'text', text: 'from events' },
+                  { type: 'image', mediaType: 'image/jpeg', data, name: 'ev.jpg' },
+                ],
+              },
+            },
+          },
+        }],
+      };
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  await flush();
+
+  const bubble = oneByClass(f.container, 'dsh-ui-bubble-user');
+  assert.ok(bubble.textContent.includes('from events'));
+  assert.equal(oneByClass(bubble, 'dsh-ui-image-thumb').getAttribute('src'),
+    'data:image/jpeg;base64,' + data);
+  f.ui.dispose();
+});
+
+test('a history image without data degrades to text only', async () => {
+  const script = (method, payload) => {
+    if (method === 'session.history') {
+      return [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'words survive' },
+          { type: 'image', mediaType: 'image/png', name: 'gone.png' },
+        ],
+      }];
+    }
+    return defaultScript(method, payload);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  await flush();
+
+  const bubble = oneByClass(f.container, 'dsh-ui-bubble-user');
+  assert.ok(bubble.textContent.includes('words survive'));
+  assert.equal(findByClass(bubble, 'dsh-ui-image-thumb').length, 0,
+    'no data → the image is not restored');
+  f.ui.dispose();
+});
+
+test('a reader quote and images coexist in one user message', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.contextCollector.selection = 'the quoted passage';
+  await fireSelectionPoll(f);
+  await stageImages(f, [makeImageCandidate({ name: 'with-quote.png' })]);
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 1);
+  assert.equal(draftChips(f).length, 1);
+
+  els.input.value = 'what about this?';
+  els.send.dispatch('command');
+  await flush();
+
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1);
+  assert.equal(prompt[0].payload.content.length, 2);
+  assert.equal(prompt[0].payload.content[0].type, 'text');
+  assert.ok(prompt[0].payload.content[0].text.includes('the quoted passage'));
+  assert.equal(prompt[0].payload.content[1].type, 'image');
+
+  const bubble = oneByClass(els.messages, 'dsh-ui-bubble-user');
+  assert.equal(findByClass(bubble, 'dsh-ui-quote-card').length, 1, 'quote card kept');
+  assert.equal(findByClass(bubble, 'dsh-ui-image-thumb').length, 1, 'image kept');
+  assert.equal(oneByClass(bubble, 'dsh-ui-user-words').textContent, 'what about this?');
+});
+
+test('a failing decode is reported and skipped without crashing', async () => {
+  const f = setup({ imageMode: 'error' });
+  await f.ui.render();
+
+  await assert.doesNotReject(stageImages(f, [makeImageCandidate()]));
+
+  assert.equal(draftChips(f).length, 0);
+  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
+});
+
+test('a decoder that never settles is rescued by the decode timeout', async () => {
+  const f = setup({ imageMode: 'hang' });
+  await f.ui.render();
+  f.picker.files = [makeImageCandidate()];
+  f.ui.getElements().imageButton.dispatch('command');
+  await flush();
+
+  assert.equal(draftChips(f).length, 0, 'still measuring');
+  assert.equal(liveTimers(f, 5000).length, 1, 'decode timeout pending');
+
+  fireTimer(f, 5000);
+  await flush();
+
+  assert.equal(draftChips(f).length, 0);
+  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
+  assert.equal(liveTimers(f, 5000).length, 0, 'the fired timeout is gone');
+});
+
+test('a picker that rejects reports imageDecodeFailed and keeps the panel alive', async () => {
+  const picker = {
+    files: [],
+    calls: 0,
+    async pickImages() {
+      picker.calls += 1;
+      throw new Error('disk error');
+    },
+  };
+  const f = setup({ picker });
+  await f.ui.render();
+
+  await assert.doesNotReject(stageImages(f, []));
+
+  assert.equal(draftChips(f).length, 0);
+  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
+  assert.ok(f.logs.some((line) => line.includes('image picker failed')));
+});
+
+test('with no picker seam and no XPCOM window, 添加图片 shows a status instead of throwing', async () => {
+  // Bootstrap's exact option set: no win, no pickImages.
+  const uiModule = loadUi();
+  const document = new FakeDocument();
+  const container = document.createElement('vbox');
+  document.documentElement.appendChild(container);
+  const pending = [];
+  const ui = uiModule.createPanelUi({
+    container,
+    document,
+    panelClient: makePanelClient(),
+    bridgeClient: makeBridgeClient('ready'),
+    contextCollector: makeContextCollector(),
+    strings: uiModule.stringsForLocale('zh'),
+    locale: 'zh',
+    log() {},
+    getBridgeState: () => 'ready',
+    now: () => 1,
+    saveSessionId() {},
+    loadSessionId: () => 's1',
+    setTimeoutImpl(fn, delay) { pending.push({ fn, delay }); return pending.length; },
+    clearTimeoutImpl() {},
+  });
+  await ui.render();
+
+  assert.doesNotThrow(() => ui.getElements().imageButton.dispatch('command'));
+  await flush();
+
+  assert.ok(panelText(container).includes(uiModule.STRINGS.zh.imagePickerUnavailable),
+    'an unavailable picker is a visible status, not an exception');
+  ui.dispose();
+});
+
+test('dispose() clears draft images, chip DOM, timers and the picker seam', async () => {
+  // 'hang' leaves the measurement in flight, which is the interesting case:
+  // its decode-timeout timer must be cancelled by dispose().
+  const f = setup({ imageMode: 'hang' });
+  await f.ui.render();
+  const els = f.ui.getElements();
+  f.picker.files = [makeImageCandidate()];
+  els.imageButton.dispatch('command');
+  await flush();
+
+  assert.equal(draftChips(f).length, 0, 'still measuring');
+  assert.equal(liveTimers(f, 5000).length, 1, 'decode timeout pending');
+  assert.ok(liveTimers(f, 500).length > 0, 'selection poll pending');
+
+  f.ui.dispose();
+
+  assert.equal(liveTimers(f, 5000).length, 0, 'measurement timer cleared');
+  assert.equal(liveTimers(f, 500).length, 0, 'poll timer cleared');
+  assert.equal(liveTimers(f, 6000).length, 0, 'status timer cleared');
+  assert.equal(findByClass(f.container, 'dsh-ui-image-chip').length, 0);
+  assert.equal(findByClass(f.container, 'dsh-ui-root').length, 0);
+  assert.equal(f.container.children.length, 0, 'container emptied');
+  // A late click cannot resurrect the picker: listeners are unbound and the
+  // seam reference was dropped.
+  assert.doesNotThrow(() => els.imageButton.dispatch('command'));
+  await flush();
+  assert.equal(f.picker.calls, 1, 'the seam was not invoked after dispose');
+  f.ui.dispose(); // idempotent
+});
+
+test('the exported validator enforces every image limit with a single error key', () => {
+  const m = loadUi();
+  assert.deepEqual(toHost(m.IMAGE_LIMITS), {
+    maxImageBytes: 8 * 1024 * 1024,
+    maxImagesPerMessage: 4,
+    maxMessageImageBytes: 24 * 1024 * 1024,
+    mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+  });
+  const check = (candidate, draft) => m.checkPickedImage(
+    candidate,
+    draft ?? { count: 0, bytes: 0 },
+  );
+
+  assert.equal(check({ mediaType: 'image/bmp', bytes: { length: 10 } }), 'imageUnsupported');
+  assert.equal(check({ mediaType: 'image/png', bytes: { length: 9 * 1024 * 1024 } }), 'imageTooLarge');
+  assert.equal(check({ mediaType: 'image/png' }), 'imageDecodeFailed');
+  assert.equal(check({ mediaType: 'image/png', bytes: { length: 10 } }, { count: 4, bytes: 0 }),
+    'tooManyImages');
+  assert.equal(
+    check({ mediaType: 'image/png', bytes: { length: 10 } },
+      { count: 3, bytes: 24 * 1024 * 1024 - 5 }),
+    'imagesTooLarge',
+  );
+  assert.equal(check({ mediaType: 'image/gif', bytes: { length: 10 } }), null,
+    'an admissible image has no error');
+
+  assert.equal(m.isAllowedImageMediaType('image/png'), true);
+  assert.equal(m.isAllowedImageMediaType('image/svg+xml'), false);
+  assert.equal(m.imagesOfBlocks([{ type: 'image', mediaType: 'image/png' }]).length, 0,
+    'no data → nothing to restore');
+  assert.equal(
+    m.imagesOfBlocks([{ type: 'image', mediaType: 'image/png', data: 'AA==', name: 'n.png' }]).length,
+    1,
+  );
+  assert.equal(m.imagesOfBlocks('not blocks').length, 0);
+  assert.equal(m.imagesOfBlocks([{ type: 'text', text: 'words' }]).length, 0);
+
+  const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+  assert.equal(m.bytesToBase64(bytes), Buffer.from(bytes).toString('base64'));
+  assert.equal(m.bytesToBase64(new Uint8Array([])), '');
 });
