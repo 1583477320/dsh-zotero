@@ -273,18 +273,33 @@
     }
   }
 
-  /** Set a XUL button's label (attribute + reflected property). */
+  /**
+   * Set a control's visible label for both button flavours.
+   *
+   * XHTML `<button>` paints its text content and ignores `label`; XUL
+   * buttons paint the `label` attribute and ignore text children. Setting all
+   * three is harmless — each element type renders only what it understands,
+   * and tests may read either surface.
+   * @param {object} button - target control.
+   * @param {string} text - the label.
+   * @returns {void}
+   */
   function setButtonLabel(button, text) {
     var value = String(text);
     try {
       button.setAttribute('label', value);
     } catch (_error) {
-      // the property below is enough
+      // the surfaces below are enough
     }
     try {
       button.label = value;
     } catch (_error) {
       // attribute above is enough
+    }
+    try {
+      button.textContent = value;
+    } catch (_error) {
+      // attribute/property above are enough
     }
   }
 
@@ -669,8 +684,11 @@
     '}',
     '.dsh-ui-new-chat, .dsh-ui-send {',
     '  -moz-appearance: none; appearance: none;',
-    '  cursor: pointer; font-size: 11px; min-height: 24px;',
+    '  cursor: pointer; font-family: inherit; font-size: 11px; min-height: 24px;',
     '  border-radius: 8px; padding: 4px 9px;',
+    // XHTML buttons inside the XUL boxes: shrink to the label rather than
+    // stretching with any toolkit `button { width: 100% }` rule.
+    '  width: auto; flex: 0 0 auto;',
     '}',
     '.dsh-ui-new-chat {',
     '  background-color: var(--blue-soft); border: 1px solid var(--blue-line);',
@@ -1370,9 +1388,21 @@
       return node;
     }
 
-    /** Build a XUL `<button>` with a localized label. */
+    /**
+     * Build an XHTML `<button>` with a localized label.
+     *
+     * XHTML rather than XUL: a XUL `<button label="…">` paints its text via
+     * native anonymous content, and under `appearance: none` that content
+     * stopped appearing on this Gecko build — the live send button showed
+     * only its border. textContent on an HTML button is painted
+     * unconditionally and takes the same CSS.
+     * @param {string} className - button class.
+     * @param {string} labelKey - STRINGS key.
+     * @param {string} fallback - English fallback.
+     * @returns {object} the button element.
+     */
     function button(className, labelKey, fallback) {
-      var node = xulNode('button', className);
+      var node = htmlNode('button', className);
       try {
         node.setAttribute('type', 'button');
       } catch (_error) {
@@ -2985,11 +3015,17 @@
       container.appendChild(rootEl);
 
       // Chrome listeners (approval-card listeners live on their own nodes).
-      listen(newChatEl, 'command', function () {
+      // The composer controls are XHTML <button>, which fire `click`; the
+      // `command` twin is the XUL-activation seam the FakeNode tests (and
+      // any host that dispatches command) use. A real button fires only
+      // `click`, so the handler never runs twice.
+      var newChatHandler = function () {
         void createSession().catch(function (error) {
           panelLog('dsh-zotero panel: new-chat failed: ' + messageOf(error));
         });
-      });
+      };
+      listen(newChatEl, 'click', newChatHandler);
+      listen(newChatEl, 'command', newChatHandler);
       listen(sessionSelectEl, 'command', function () {
         var value = '';
         try {
@@ -3002,12 +3038,14 @@
           panelLog('dsh-zotero panel: session switch failed: ' + messageOf(error));
         });
       });
-      listen(sendEl, 'command', function () {
+      var sendHandler = function () {
         var work = running ? stopTurn() : send();
         void work.catch(function (error) {
           panelLog('dsh-zotero panel: composer action failed: ' + messageOf(error));
         });
-      });
+      };
+      listen(sendEl, 'click', sendHandler);
+      listen(sendEl, 'command', sendHandler);
       listen(inputEl, 'keypress', function (event) {
         var isEnter = event && (event.key === 'Enter' || event.keyCode === 13);
         if (!isEnter) return;

@@ -1255,6 +1255,8 @@ test('stop button: during a run it calls session.cancel and reverts on a termina
   await flush();
 
   assert.equal(controlLabel(els.send), '停止', 'send becomes stop while running');
+  assert.equal(els.send.textContent, '停止',
+    'XHTML button: the glyph is textContent, always painted (not anonymous content)');
   els.send.dispatch('command');
   await flush();
 
@@ -1272,6 +1274,7 @@ test('stop button: during a run it calls session.cancel and reverts on a termina
   });
   await flush();
   assert.equal(controlLabel(els.send), '发送', 'button reverts after the terminal state');
+  assert.equal(els.send.textContent, '发送');
 });
 
 test('a durable assistant/message settles the transient bubble without duplicating it', async () => {
