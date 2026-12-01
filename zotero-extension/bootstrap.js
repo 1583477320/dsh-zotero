@@ -214,6 +214,9 @@ async function _doStartup(rootURI) {
     // placeholder, so a failure here is diagnostic only.
     log('chrome registration skipped: ' + messageOf(error));
   }
+  // The panel's whale is delivered as an inlined data URI (chrome:// and
+  // resource:// both returned FILE_NOT_FOUND for the packaged PNG on this
+  // host), so no resource substitution is needed.
 
   // -- 2. main window ------------------------------------------------------
   try {

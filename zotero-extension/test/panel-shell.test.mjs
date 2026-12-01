@@ -394,7 +394,10 @@ test('mount() builds a header (whale + title + ×) and a body with a placeholder
   // The dsh whale anchors the header to the product identity.
   assert.equal(whale.tagName, 'IMAGE');
   assert.equal(whale.getAttribute('class'), 'dsh-zotero-panel-whale');
-  assert.equal(whale.getAttribute('src'), 'chrome://dsh-zotero/deepseek-256.png');
+  const whaleSrc = whale.getAttribute('src');
+  assert.ok(String(whaleSrc).startsWith('data:image/png;base64,'),
+    'the header whale must be an inlined data URI (chrome:// and resource:// both fail on this host)');
+  assert.ok(String(whaleSrc).length > 10000, 'the full PNG must be inlined');
 
   assert.equal(title.tagName, 'LABEL');
   assert.equal(title.getAttribute('class'), 'dsh-zotero-panel-title');

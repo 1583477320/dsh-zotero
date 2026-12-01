@@ -1672,7 +1672,10 @@ test('the empty state leads with the dsh whale, a greeting and a hint', async ()
   const logo = els.empty.children[0];
   assert.ok(logo, 'whale logo first');
   assert.ok(String(logo.className).includes('dsh-ui-empty-logo'));
-  assert.equal(logo.getAttribute('src'), 'chrome://dsh-zotero/deepseek-256.png');
+  const logoSrc = String(logo.getAttribute('src'));
+  assert.ok(logoSrc.startsWith('data:image/png;base64,'),
+    'the empty-state whale must be an inlined data URI (no protocol registration)');
+  assert.ok(logoSrc.length > 10000, 'the full PNG must be inlined');
 
   assert.equal(els.empty.children[1].textContent, '开始新对话吧');
   assert.equal(els.empty.children[2].textContent,
@@ -1695,7 +1698,7 @@ test('the panel paints in the dsh visual language (tokens, whale avatar, blue bu
   assert.match(css, /@media \(prefers-color-scheme: dark\)[\s\S]*?--canvas:\s*#17171c;/);
 
   // The assistant whale is a ::before background, so streaming needs no DOM.
-  assert.match(css, /\.dsh-ui-bubble-assistant::before\s*\{[\s\S]*?url\(chrome:\/\/dsh-zotero\/deepseek-256\.png\)/);
+  assert.match(css, /\.dsh-ui-bubble-assistant::before\s*\{[\s\S]*?url\(data:image\/png;base64,/);
   // dsh user bubble: soft blue, asymmetric 15/15/5/15 radius.
   assert.match(css, /\.dsh-ui-bubble-user\s*\{[\s\S]*?border-radius:\s*15px 15px 5px 15px;/);
   // Composer is the rounded white dsh box.
