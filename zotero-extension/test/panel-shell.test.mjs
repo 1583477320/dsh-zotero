@@ -478,7 +478,7 @@ test('mount() injects exactly one stylesheet (#dsh-zotero-panel-style) on docume
   assert.match(style.textContent, /\.dsh-zotero-panel\s*\{/);
   assert.match(style.textContent, /\.dsh-zotero-panel-close:hover/);
   assert.match(style.textContent, /@media \(prefers-color-scheme: dark\)/);
-  assert.match(style.textContent, /max-width:\s*45%/,
+  assert.match(style.textContent, /max-width:\s*25%/,
     'the panel must have a hard width ceiling: content-driven growth may not cover the paper');
 
   shell.mount(win);
