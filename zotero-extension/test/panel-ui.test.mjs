@@ -515,12 +515,25 @@ function makeBridgeClient(initialState = 'ready') {
 
 /**
  * Fake context collector. `mode`: 'value' (default) | 'null' | 'throw'.
- * The returned payload matches `src/context.js`'s capture() contract.
+ *
+ * Also doubles as the reader-selection source for the auto-quote poll:
+ * `collector.selection` is what `facade.getReaderSelection()` returns, and
+ * `collector.selectionThrows` makes it throw (reader mid-teardown).
  */
 function makeContextCollector(mode = 'value') {
   const collector = {
     mode,
     captures: 0,
+    /** current reader selection the poll sees */
+    selection: '',
+    /** make getReaderSelection throw (reader gone) */
+    selectionThrows: false,
+    facade: {
+      getReaderSelection() {
+        if (collector.selectionThrows) throw new Error('reader gone');
+        return collector.selection;
+      },
+    },
     async capture() {
       collector.captures += 1;
       if (mode === 'throw') throw new Error('capture exploded');
@@ -617,8 +630,27 @@ function setup(options = {}) {
     logs,
     savedSessionIds,
     timers,
+    timerState,
     strings,
   };
+}
+
+/**
+ * Fire the next live 500ms timer — the reader-selection poll tick.
+ *
+ * Status timers are 6000ms and the poll is 500ms, so the delay identifies it
+ * without depending on scheduling order. The fired entry is removed and the
+ * poll's own reschedule is then the next 500ms entry.
+ * @param {object} fixture - from setup().
+ * @returns {void}
+ */
+function fireSelectionPoll(fixture) {
+  const index = fixture.timers.findIndex(
+    (entry) => entry.delay === 500 && !fixture.timerState.cleared.has(entry.id),
+  );
+  assert.ok(index !== -1, 'expected the 500ms selection poll to be scheduled');
+  const entry = fixture.timers.splice(index, 1)[0];
+  entry.fn();
 }
 
 /** rpc calls with a given method, in call order. */
@@ -632,7 +664,7 @@ function callsWith(fixture, method) {
 // 1. render() structure + XSS
 // ===========================================================================
 
-test('render() builds session bar, context area, empty message list and composer', async () => {
+test('render() builds session bar, empty message list and composer', async () => {
   const uiModule = loadUi();
   const document = new FakeDocument();
   const container = document.createElement('vbox');
@@ -653,6 +685,9 @@ test('render() builds session bar, context area, empty message list and composer
     return defaultScript(method);
   });
 
+  // Fake timers are mandatory: render() starts the reader-selection poll, and
+  // a real setTimeout chain would keep the test process alive forever.
+  const pending = [];
   const ui = uiModule.createPanelUi({
     container,
     document,
@@ -666,6 +701,8 @@ test('render() builds session bar, context area, empty message list and composer
     now: () => 1,
     saveSessionId() {},
     loadSessionId: () => 'hostile',
+    setTimeoutImpl(fn, delay) { pending.push({ fn, delay }); return pending.length; },
+    clearTimeoutImpl() {},
   });
   await ui.render();
 
@@ -674,10 +711,10 @@ test('render() builds session bar, context area, empty message list and composer
   assert.equal(els.root.parentNode, container);
   assert.ok(els.sessionSelect, 'session selector');
   assert.ok(els.newChat, 'new-chat button');
-  assert.ok(els.attach, 'attach-context button');
   assert.ok(els.messages, 'message list');
   assert.ok(els.input, 'composer textbox');
   assert.ok(els.send, 'send button');
+  assert.ok(pending.length > 0, 'the selection poll is scheduled');
 
   // The message list starts empty (no bubbles, no approval cards).
   noByClass(els.messages, 'dsh-ui-bubble');
@@ -698,6 +735,7 @@ test('render() builds session bar, context area, empty message list and composer
     0,
     'render() must never assign innerHTML',
   );
+  ui.dispose();
 });
 
 // ===========================================================================
@@ -771,56 +809,105 @@ test('session.create failure shows a status, does not crash, and leaves the comp
 });
 
 // ===========================================================================
-// 3. context chip
+// 3. reader-selection auto-quote (replaces the old 📎 attach button)
 // ===========================================================================
 
-test('attach context: capture() non-null shows a dismissible chip with the title', async () => {
+test('a new reader selection is pulled into the composer as a quoted block', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  assert.ok(els.attach, 'attach button present before capture');
-  els.attach.dispatch('command');
-  await flush();
+  assert.equal(els.input.value, '', 'composer starts empty');
+  f.contextCollector.selection = 'matrix geometry matters here';
+  fireSelectionPoll(f);
 
-  assert.equal(f.contextCollector.captures, 1);
-  const chip = oneByClass(f.container, 'dsh-ui-chip');
-  const chipLabel = oneByClass(chip, 'dsh-ui-chip-label');
-  assert.equal(chipLabel.textContent, '上下文: Paper A');
-  noByClass(f.container, 'dsh-ui-attach');
-
-  // Dismiss removes the pending context and restores the button.
-  const dismiss = oneByClass(chip, 'dsh-ui-chip-dismiss');
-  dismiss.dispatch('command');
-  await flush();
-  noByClass(f.container, 'dsh-ui-chip');
-  assert.ok(f.ui.getElements().attach, 'attach button returns after dismiss');
+  assert.equal(els.input.value, '> matrix geometry matters here\n\n',
+    'selection appears immediately, quoted, with a blank line to type below');
+  // No separate context RPC — the quote is part of the message text.
+  assert.equal(callsWith(f, 'context.share').length, 0);
 });
 
-test('attach context: capture() null shows 无可附加的上下文', async () => {
-  const f = setup({ contextMode: 'null' });
+test('a newer selection replaces the quote and preserves the typed question', async () => {
+  const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  els.attach.dispatch('command');
-  await flush();
+  f.contextCollector.selection = 'first passage';
+  fireSelectionPoll(f);
+  els.input.value = els.input.value + 'what does this claim?';
+  assert.ok(els.input.value.includes('what does this claim?'));
 
-  noByClass(f.container, 'dsh-ui-chip');
-  assert.ok(panelText(f.container).includes('无可附加的上下文'));
+  f.contextCollector.selection = 'second passage';
+  fireSelectionPoll(f);
+
+  assert.ok(els.input.value.startsWith('> second passage\n\n'),
+    'the new selection becomes the quote');
+  assert.ok(els.input.value.endsWith('what does this claim?'),
+    'the question typed after the old quote survives the swap');
+  assert.ok(!els.input.value.includes('first passage'),
+    'the replaced quote is gone');
 });
 
-test('attach context: a throwing capture shows a status and does not crash', async () => {
-  const f = setup({ contextMode: 'throw' });
+test('a persistent selection never re-inserts', async () => {
+  const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  assert.doesNotThrow(() => els.attach.dispatch('command'));
-  await flush();
+  f.contextCollector.selection = 'same words';
+  fireSelectionPoll(f);
+  const once = els.input.value;
+  fireSelectionPoll(f);
+  fireSelectionPoll(f);
 
-  noByClass(f.container, 'dsh-ui-chip');
-  assert.ok(panelText(f.container).includes('采集上下文失败'));
-  // The UI is still alive and can capture again.
-  assert.ok(f.ui.getElements().attach);
+  assert.equal(els.input.value, once, 'no duplicates while the selection persists');
+});
+
+test('if the user deletes the quote, a fresh selection re-prepends it', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.contextCollector.selection = 'discardable quote';
+  fireSelectionPoll(f);
+  els.input.value = 'my own text';
+  assert.equal(els.input.value, 'my own text');
+
+  f.contextCollector.selection = 'wanted after all';
+  fireSelectionPoll(f);
+
+  assert.equal(els.input.value, '> wanted after all\n\nmy own text');
+});
+
+test('a long selection is truncated for the composer', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.contextCollector.selection = 'x'.repeat(5000);
+  fireSelectionPoll(f);
+
+  assert.ok(els.input.value.length < 1700,
+    'a huge selection must not flood the composer');
+  assert.ok(els.input.value.includes('…'), 'the cut is marked');
+});
+
+test('a missing or throwing reader selection never crashes the poll', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  // No facade at all: the collector fake still has one, so drop it.
+  const facade = f.contextCollector.facade;
+  f.contextCollector.facade = null;
+  assert.doesNotThrow(() => fireSelectionPoll(f));
+  assert.equal(els.input.value, '');
+
+  f.contextCollector.facade = facade;
+  f.contextCollector.selectionThrows = true;
+  assert.doesNotThrow(() => fireSelectionPoll(f));
+  assert.equal(els.input.value, '');
+  // The poll kept running after the error.
+  assert.ok(f.timers.some((entry) => entry.delay === 500));
 });
 
 // ===========================================================================
@@ -852,66 +939,35 @@ test('send without context: one session.prompt with the typed text, user bubble,
   assert.equal(callsWith(f, 'context.share').length, 0);
 });
 
-test('send WITH context: context.share first, then prompt; chip cleared', async () => {
+test('an auto-quoted selection travels inside the prompt, with no context RPC', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  els.attach.dispatch('command');
-  await flush();
-  assert.ok(findByClass(f.container, 'dsh-ui-chip').length === 1);
+  f.contextCollector.selection = 'the quoted passage';
+  fireSelectionPoll(f);
+  els.input.value = els.input.value + 'explain this';
+  assert.ok(els.input.value.includes('explain this'));
 
   f.panelClient.calls.length = 0; // only observe the send's rpcs
-  els.input.value = 'what is this paper about?';
   els.send.dispatch('command');
   await flush();
 
-  const methods = f.panelClient.calls.map((call) => call.method);
-  const shareIndex = methods.indexOf('context.share');
-  const promptIndex = methods.indexOf('session.prompt');
-  assert.ok(shareIndex !== -1, 'context.share must be called');
-  assert.ok(promptIndex !== -1, 'session.prompt must be called');
-  assert.ok(shareIndex < promptIndex, 'context.share must be sent BEFORE the prompt');
-
-  assert.deepEqual(f.panelClient.calls[shareIndex].payload, {
-    sessionId: 's1',
-    context: { kind: 'selection', title: 'Paper A', text: 'body text' },
-  });
-  assert.deepEqual(f.panelClient.calls[promptIndex].payload, {
+  assert.equal(callsWith(f, 'context.share').length, 0,
+    'the quote is part of the message; no side-channel RPC');
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1);
+  assert.deepEqual(prompt[0].payload, {
     sessionId: 's1',
     mode: 'queue',
-    content: [{ type: 'text', text: 'what is this paper about?' }],
+    content: [{ type: 'text', text: '> the quoted passage\n\nexplain this' }],
   });
 
-  noByClass(f.container, 'dsh-ui-chip'), 'chip is consumed by the send';
-  assert.ok(panelText(f.container).includes('上下文已附加'));
-});
-
-test('context.share rejection still sends the prompt and shows an error status', async () => {
-  const script = (method, payload) => {
-    if (method === 'context.share') {
-      const error = new Error('share unavailable');
-      error.code = 'unavailable';
-      throw error;
-    }
-    return defaultScript(method, payload);
-  };
-  const f = setup({ script });
-  await f.ui.render();
-  const els = f.ui.getElements();
-
-  els.attach.dispatch('command');
-  await flush();
-  f.panelClient.calls.length = 0;
-
-  els.input.value = 'still send me';
-  els.send.dispatch('command');
-  await flush();
-
-  assert.equal(callsWith(f, 'session.prompt').length, 1,
-    'prompt must be sent even when context.share fails');
-  assert.ok(panelText(f.container).includes('附加上下文失败'));
-  noByClass(f.container, 'dsh-ui-chip');
+  const userBubbles = findByClass(els.messages, 'dsh-ui-bubble-user');
+  assert.equal(userBubbles.length, 1);
+  assert.equal(userBubbles[0].textContent, '> the quoted passage\n\nexplain this',
+    'the user bubble shows exactly what was sent');
+  assert.equal(els.input.value, '', 'composer cleared after send');
 });
 
 test('Enter sends, Shift+Enter inserts a newline', async () => {
@@ -1128,6 +1184,9 @@ test('renderMarkdown handles bold, inline code, fences, lists, links and escapes
     '1. first',
     '2. second',
     '',
+    '> quoted passage',
+    '> second quoted line',
+    '',
     '[site](https://example.com) [bad](javascript:alert(1)) <script>alert(1)</script>',
   ].join('\n');
 
@@ -1154,6 +1213,11 @@ test('renderMarkdown handles bold, inline code, fences, lists, links and escapes
   const ols = findByClass(host, 'md-ol');
   assert.equal(ols.length, 1);
   assert.equal(ols[0].children.length, 2);
+
+  const quotes = findByClass(host, 'md-quote');
+  assert.equal(quotes.length, 1, 'consecutive > lines become one blockquote');
+  assert.equal(quotes[0].tagName, 'BLOCKQUOTE');
+  assert.equal(quotes[0].textContent, 'quoted passage\nsecond quoted line');
 
   const anchors = findByClass(host, 'md-link');
   assert.equal(anchors.length, 1, 'only the https link becomes an anchor');
@@ -1421,7 +1485,7 @@ test('STRINGS zh and en differ, and stringsForLocale maps locales as documented'
   const zh = uiModule.STRINGS.zh;
   const en = uiModule.STRINGS.en;
 
-  for (const key of ['newChat', 'attachContext', 'send', 'stop', 'noContext', 'sessionCreateFailed']) {
+  for (const key of ['newChat', 'send', 'stop', 'promptFailed', 'sessionCreateFailed']) {
     assert.notEqual(zh[key], en[key], `key ${key} should differ between locales`);
   }
 
@@ -1592,7 +1656,7 @@ test('session.list rejection shows a status and does not crash', async () => {
   assert.ok(f.logs.some((line) => line.includes('session.list')));
   // The rest of the chrome is still there.
   assert.ok(f.ui.getElements().input);
-  assert.ok(f.ui.getElements().attach);
+  assert.ok(f.ui.getElements().send);
 });
 
 test('unknown event shapes are logged once and ignored, never thrown', async () => {

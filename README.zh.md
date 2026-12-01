@@ -125,8 +125,8 @@ Zotero 主窗口**最右侧**有一个可停靠的聊天侧栏，边读文献边
 | 区域 | 行为 |
 | --- | --- |
 | 会话栏 | 下拉选择已有会话 ＋ 「＋ 新对话」。首次打开自动 `session.list`，无可用会话则 `session.create`；会话 id 持久化到 `dsh-zotero.sessionId`，重启 Zotero 后恢复 |
-| 上下文条 | 「📎 附加当前上下文」调用 `capture()`：阅读器选区 → 阅读器文档文本 → 当前 PDF 页文本 → 选中条目摘要（按此优先级，取到即止）。暂存为 chip 后，**下一次发送前**经 `context.share` 注入会话，然后才发 `session.prompt` |
-| 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
+| 自动引用 | 在阅读器里**选中文字**，约 0.5 秒内输入框顶部自动出现 `> 引用块`＋空行，直接在其下输入问题即可。再选一段会**替换**引用块并**保留**你已输入的问题；引用是消息文本的一部分，随 `session.prompt` 一起发出（不再有独立的 `context.share` 往返）。超长选区截断至 1500 字符并标 `…`；选区清空不会自动删除引用，手动删掉后重新选中会再次插入 |
+| 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、`>` 引用块、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
 | 审批卡片 | `question/requested` 事件渲染选项卡片，点击经 `respond` 回传受理 / 取消。无法识别的 `approval/*` 事件**不伪造应答**，提示「请在 DSH 网页界面中处理此审批」 |
 | 输入框 | Enter 发送、Shift+Enter 换行；仅在桥状态 `ready` 时可用。生成中按钮变「停止」→ `session.cancel` |
 

@@ -127,8 +127,8 @@ From top to bottom:
 | Area | Behaviour |
 | --- | --- |
 | Session bar | Dropdown of existing sessions plus **＋ New chat**. On first open it runs `session.list`, creating a session via `session.create` when none is usable; the id persists to `dsh-zotero.sessionId` and is restored after a Zotero restart |
-| Context row | **📎 Attach current context** runs `capture()`: reader selection → reader document text → current PDF page text → selected-item summary (first hit wins). Staged as a chip, it is sent through `context.share` **before** the next `session.prompt` |
-| Message list | User / assistant bubbles; assistant text renders through a small built-in Markdown renderer (bold, inline and fenced code, ordered and unordered lists, http(s) links; `javascript:` links degrade to plain text). Streaming deltas arrive on `session/assistant-stream` events |
+| Auto-quote | **Select text in the reader** and within ~0.5 s the composer gains a `> quoted block` plus a blank line at the top — type the question underneath and send. Selecting again **replaces** the quote while **keeping** whatever you already typed after it. The quote is part of the message text and travels with `session.prompt` (no separate `context.share` round-trip). Selections over 1500 chars are truncated with a `…` marker; clearing the selection does not remove the quote, and selecting again after you delete it re-inserts it |
+| Message list | User / assistant bubbles; assistant text renders through a small built-in Markdown renderer (bold, inline and fenced code, ordered and unordered lists, `>` blockquotes, http(s) links; `javascript:` links degrade to plain text). Streaming deltas arrive on `session/assistant-stream` events |
 | Approval cards | `question/requested` events render option cards whose answers go back through `respond`. Unrecognised `approval/*` events are **never faked** — the card asks you to handle the approval in the DSH web interface |
 | Composer | Enter sends, Shift+Enter inserts a newline; usable only while the bridge state is `ready`. While a turn runs the button becomes **Stop** → `session.cancel` |
 

@@ -145,13 +145,6 @@
       newChat: '＋ 新对话',
       sessionPlaceholder: '选择会话…',
       composerPlaceholder: '输入消息…',
-      attachContext: '📎 附加当前上下文',
-      contextPrefix: '上下文: ',
-      contextDismiss: '移除',
-      contextAttached: '上下文已附加',
-      noContext: '无可附加的上下文',
-      contextCaptureFailed: '采集上下文失败',
-      contextShareFailed: '附加上下文失败，已直接发送',
       send: '发送',
       stop: '停止',
       notReady: '连接尚未就绪，请稍候…',
@@ -172,13 +165,6 @@
       newChat: '＋ New chat',
       sessionPlaceholder: 'Select a session…',
       composerPlaceholder: 'Type a message…',
-      attachContext: '📎 Attach current context',
-      contextPrefix: 'Context: ',
-      contextDismiss: 'Remove',
-      contextAttached: 'Context attached',
-      noContext: 'No context to attach',
-      contextCaptureFailed: 'Failed to capture context',
-      contextShareFailed: 'Failed to attach context; sent anyway',
       send: 'Send',
       stop: 'Stop',
       notReady: 'Bridge not ready yet; please wait…',
@@ -387,6 +373,7 @@
 
     function isBlockStarter(line) {
       return /^\s*```/.test(line)
+        || /^\s*>\s?/.test(line)
         || /^\s*[-*+]\s+/.test(line)
         || /^\s*\d+[.)]\s+/.test(line);
     }
@@ -423,6 +410,21 @@
         code.textContent = codeLines.join('\n');
         pre.appendChild(code);
         fragment.appendChild(pre);
+        continue;
+      }
+
+      // Blockquote: consecutive `>` lines (the panel's reader-selection
+      // quotes arrive in user bubbles this way).
+      if (/^\s*>/.test(line)) {
+        var quote = htmlElement(document, 'blockquote');
+        addClass(quote, 'md-quote');
+        var quoteLines = [];
+        while (index < lines.length && /^\s*>/.test(lines[index])) {
+          quoteLines.push(lines[index].replace(/^\s*>\s?/, ''));
+          index += 1;
+        }
+        renderInline(quote, quoteLines.join('\n'), document);
+        fragment.appendChild(quote);
         continue;
       }
 
@@ -580,25 +582,15 @@
     '}',
     '.dsh-ui-sessions { padding: 5px 6px 3px 6px; }',
     '.dsh-ui-session-select { -moz-box-flex: 1; flex: 1; min-width: 0; }',
-    '.dsh-ui-new-chat, .dsh-ui-attach, .dsh-ui-send,',
-    '.dsh-ui-chip-dismiss {',
+    '.dsh-ui-new-chat, .dsh-ui-send {',
     '  -moz-appearance: none; appearance: none;',
     '  background-color: #e8e8e8; border: 1px solid #c8c8c8;',
     '  border-radius: 4px; color: #333333; cursor: pointer;',
     '  font-size: 11px; padding: 3px 7px; margin-left: 4px;',
     '  min-height: 22px;',
     '}',
-    '.dsh-ui-new-chat:hover, .dsh-ui-attach:hover, .dsh-ui-send:hover,',
-    '.dsh-ui-chip-dismiss:hover { background-color: #dcdcdc; }',
+    '.dsh-ui-new-chat:hover, .dsh-ui-send:hover { background-color: #dcdcdc; }',
     '.dsh-ui-send[dsh-stop="true"] { background-color: #f5d0d0; border-color: #d8a0a0; }',
-    '.dsh-ui-context { padding: 2px 6px 4px 6px; min-height: 24px; }',
-    '.dsh-ui-chip {',
-    '  -moz-box-flex: 1; flex: 1; align-items: center;',
-    '  background-color: #e5f0e5; border: 1px solid #bcd4bc;',
-    '  border-radius: 4px; padding: 2px 4px 2px 6px;',
-    '}',
-    '.dsh-ui-chip-label { -moz-box-flex: 1; flex: 1; min-width: 0; color: #2c5e2c; }',
-    '.dsh-ui-chip-dismiss { margin-left: 4px; margin-right: 0; }',
     '.dsh-ui-messages {',
     '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 0; min-width: 0; max-width: 100%;',
     '  overflow-y: auto; overflow-x: hidden;',
@@ -656,6 +648,10 @@
     '  margin: 4px 0 8px 0; padding-left: 18px;',
     '}',
     '.dsh-ui-bubble-assistant .md-link { color: #1a5fb4; }',
+    '.dsh-ui-bubble-assistant .md-quote {',
+    '  border-left: 3px solid #c8c8cc; padding-left: 8px; margin: 4px 0 8px 0;',
+    '  color: #6a6a70;',
+    '}',
     '.dsh-ui-approval, .dsh-ui-approval-degraded {',
     '  align-self: stretch; background-color: #fff8e6;',
     '  border: 1px solid #e8d49a; border-radius: 6px;',
@@ -695,13 +691,10 @@
     '.dsh-ui-send { margin-left: 5px; margin-bottom: 0; }',
     '@media (prefers-color-scheme: dark) {',
     '  .dsh-ui-root { color: #e6e6e6; }',
-    '  .dsh-ui-new-chat, .dsh-ui-attach, .dsh-ui-send, .dsh-ui-chip-dismiss {',
+    '  .dsh-ui-new-chat, .dsh-ui-send {',
     '    background-color: #3a3a40; border-color: #55555c; color: #e6e6e6;',
     '  }',
-    '  .dsh-ui-new-chat:hover, .dsh-ui-attach:hover, .dsh-ui-send:hover,',
-    '  .dsh-ui-chip-dismiss:hover { background-color: #48484f; }',
-    '  .dsh-ui-chip { background-color: #2c4430; border-color: #4a6b4f; }',
-    '  .dsh-ui-chip-label { color: #bfe0c2; }',
+    '  .dsh-ui-new-chat:hover, .dsh-ui-send:hover { background-color: #48484f; }',
     '  .dsh-ui-heading { color: #b0b0b6; border-bottom-color: #45454b; }',
     '  .dsh-ui-banner { background-color: #4a4326; border-color: #6b6130; color: #e6d79a; }',
     '  .dsh-ui-bubble-user { background-color: #24405c; border-color: #35597c; color: #dbeafe; }',
@@ -909,8 +902,21 @@
     /** pending approval cards: {rpcId, sessionId, node} */
     var approvals = [];
 
-    /** context captured for the NEXT send */
-    var pendingContext = null;
+    /**
+     * Reader-selection auto-quote (replaces the old 📎 attach button).
+     *
+     * `lastReaderSelection` is the last selection text the poll saw — used to
+     * detect CHANGE, so a persistent selection never re-inserts. `autoQuote`
+     * is the quote block we last placed in the composer, so a newer selection
+     * can replace exactly that prefix while preserving the question the user
+     * already typed after it.
+     */
+    var lastReaderSelection = '';
+    var autoQuote = null;
+    /** poll loop bookkeeping */
+    var selectionPollTimer = null;
+    var selectionPolling = false;
+
     /** a turn is in flight (send button reads 停止) */
     var running = false;
     /** live assistant attempt: index into `messages` */
@@ -936,8 +942,6 @@
     var sessionSelectEl = null;
     var menupopupEl = null;
     var newChatEl = null;
-    var contextBarEl = null;
-    var attachEl = null;
     var messagesEl = null;
     var headingEl = null;
     var bannerEl = null;
@@ -1402,78 +1406,128 @@
       return messages.length - 1;
     }
 
-    // -- context chip --------------------------------------------------------
+    // -- reader-selection auto-quote ----------------------------------------
 
-    /** Keep only the three keys the BridgeServer forwards. */
-    function normalizeContext(capture) {
-      var kind = typeof capture.kind === 'string' && capture.kind !== ''
-        ? capture.kind
-        : 'manual';
-      var title = typeof capture.title === 'string' ? capture.title : '';
-      var text;
-      if (typeof capture.text === 'string') {
-        text = capture.text;
+    /**
+     * Longest selection pulled into the composer as a quote. Beyond this the
+     * tail is dropped with a marker: a 30-page paste would make the composer
+     * unusable and the prompt enormous.
+     */
+    var MAX_QUOTE_CHARS = 1500;
+    /** How often the reader selection is polled (ms). */
+    var SELECTION_POLL_MS = 500;
+
+    /**
+     * Build the `> ...` quote block for one selection. Every line is prefixed
+     * so the block renders as a Markdown blockquote in the transcript and
+     * stays unambiguous while the user edits around it.
+     * @param {string} text - selection text (already truncated if needed).
+     * @returns {string} the quote block, without a trailing blank line.
+     */
+    function quoteBlock(text) {
+      var source = typeof text === 'string' ? text : String(text == null ? '' : text);
+      var lines = source.replace(/\r\n/g, '\n').split('\n');
+      var out = [];
+      for (var i = 0; i < lines.length; i++) out.push('> ' + lines[i]);
+      return out.join('\n');
+    }
+
+    /** Truncate a selection for the composer, marking the cut. */
+    function truncateQuote(text) {
+      var source = typeof text === 'string' ? text : String(text == null ? '' : text);
+      if (source.length <= MAX_QUOTE_CHARS) return source;
+      return source.slice(0, MAX_QUOTE_CHARS) + '\n…';
+    }
+
+    /**
+     * Place (or replace) the auto-quote block in the composer.
+     *
+     * Rules:
+     *  - a newer selection replaces the block this UI last inserted and keeps
+     *    whatever the user already typed after it (their question);
+     *  - if the user deleted or edited that block, the new quote is prepended
+     *    as a fresh intent;
+     *  - the block always ends with a blank line so typing continues below it.
+     * @param {string} selection - raw selection text.
+     * @returns {void}
+     */
+    function insertQuote(selection) {
+      var truncated = truncateQuote(selection);
+      var block = quoteBlock(truncated);
+      var current = composerText();
+
+      var next;
+      if (autoQuote === null) {
+        next = block + '\n\n' + current;
       } else {
-        try {
-          text = String(capture.text === null || capture.text === undefined ? '' : capture.text);
-        } catch (_error) {
-          text = '';
+        var oldBlock = quoteBlock(autoQuote);
+        if (current.indexOf(oldBlock) === 0) {
+          var rest = current.slice(oldBlock.length).replace(/^\n+/, '');
+          next = block + (rest === '' ? '\n\n' : '\n\n' + rest);
+        } else {
+          // The user removed our block; a new selection is a new intent.
+          next = block + '\n\n' + current;
         }
       }
-      return { kind: kind, title: title, text: text };
+      autoQuote = truncated;
+      setComposerText(next);
     }
 
-    /** Redraw the context row: attach button, or a pending chip. */
-    function renderContext() {
-      if (!contextBarEl) return;
-      contextBarEl.replaceChildren();
-      if (pendingContext === null) {
-        if (attachEl) contextBarEl.appendChild(attachEl);
-        return;
-      }
-      var chip = xulNode('hbox', 'dsh-ui-chip');
-      chip.setAttribute('align', 'center');
-      var label = xulNode('description', 'dsh-ui-chip-label');
-      label.textContent = stringFrom('contextPrefix', 'Context: ') + pendingContext.title;
-      chip.appendChild(label);
-      var dismiss = button('dsh-ui-chip-dismiss', 'contextDismiss', 'Remove');
-      listen(dismiss, 'command', function () {
-        pendingContext = null;
-        renderContext();
-      });
-      chip.appendChild(dismiss);
-      contextBarEl.appendChild(chip);
-    }
-
-    /** "📎 附加当前上下文" → capture and stage the payload for the next send. */
-    async function handleAttach() {
-      if (disposed) return;
-      if (!contextCollector || typeof contextCollector.capture !== 'function') {
-        setStatus(stringFrom('noContext', 'No context to attach'));
-        return;
-      }
-      var capture;
+    /**
+     * Read the active reader's current selection; empty when there is none or
+     * reader access is unavailable. Never throws — the poll must survive a
+     * reader that is mid-teardown.
+     * @returns {string} trimmed selection text.
+     */
+    function readReaderSelection() {
       try {
-        capture = await contextCollector.capture();
-      } catch (error) {
-        panelLog('dsh-zotero panel: context capture failed: ' + messageOf(error));
-        setStatus(stringFrom('contextCaptureFailed', 'Failed to capture context'));
-        return;
+        var facade = contextCollector && contextCollector.facade;
+        if (!facade || typeof facade.getReaderSelection !== 'function') return '';
+        var value = facade.getReaderSelection();
+        if (value === null || value === undefined) return '';
+        return String(value).trim();
+      } catch (_error) {
+        return '';
       }
+    }
+
+    /**
+     * One poll tick: detect a CHANGED reader selection and pull it into the
+     * composer as a quote. Change-based (not presence-based), so a selection
+     * that simply persists never re-inserts while the user types. Reschedules
+     * itself until disposed.
+     * @returns {void}
+     */
+    function pollReaderSelection() {
+      selectionPollTimer = null;
       if (disposed) return;
-      if (capture === null || capture === undefined) {
-        setStatus(stringFrom('noContext', 'No context to attach'));
-        return;
+      var selection = readReaderSelection();
+      if (selection !== lastReaderSelection) {
+        lastReaderSelection = selection;
+        if (selection !== '') insertQuote(selection);
       }
-      if (typeof capture === 'string') {
-        capture = { kind: 'manual', title: capture, text: capture };
+      if (!disposed && typeof setTimeoutImpl === 'function') {
+        selectionPolling = true;
+        selectionPollTimer = setTimeoutImpl(pollReaderSelection, SELECTION_POLL_MS);
+      } else {
+        selectionPolling = false;
       }
-      if (typeof capture !== 'object') {
-        setStatus(stringFrom('noContext', 'No context to attach'));
-        return;
+    }
+
+    /** Start the selection poll once per UI instance. */
+    function startSelectionPoll() {
+      if (selectionPolling || disposed || typeof setTimeoutImpl !== 'function') return;
+      selectionPolling = true;
+      selectionPollTimer = setTimeoutImpl(pollReaderSelection, SELECTION_POLL_MS);
+    }
+
+    /** Stop the poll; safe to call repeatedly. */
+    function stopSelectionPoll() {
+      selectionPolling = false;
+      if (selectionPollTimer !== null && typeof clearTimeoutImpl === 'function') {
+        try { clearTimeoutImpl(selectionPollTimer); } catch (_error) { /* best effort */ }
       }
-      pendingContext = normalizeContext(capture);
-      renderContext();
+      selectionPollTimer = null;
     }
 
     // -- transcript history --------------------------------------------------
@@ -1735,10 +1789,13 @@
     }
 
     /**
-     * Send the composer text. Order (P8 contract):
-     *   (a) share the staged context (non-fatal on failure),
-     *   (b) issue `session.prompt`,
-     *   (c) optimistically append the user bubble and clear the composer.
+     * Send the composer text.
+     *
+     * The text may open with an auto-inserted `> quote` block (reader
+     * selection); it travels as part of the user's message, so no separate
+     * `context.share` round-trip is needed. Order:
+     *   (a) optimistically append the user bubble and clear the composer,
+     *   (b) issue `session.prompt` with the full text.
      */
     async function send() {
       if (disposed) return;
@@ -1756,31 +1813,17 @@
       }
       if (running) return; // the button is 停止, not 发送
 
-      // (a) consume the staged context for THIS send, then clear the chip.
-      var context = pendingContext;
-      pendingContext = null;
-      renderContext();
-      if (context !== null) {
-        try {
-          await rpc('context.share', { sessionId: sessionId, context: context });
-          if (disposed) return;
-          setStatus(stringFrom('contextAttached', 'Context attached'));
-        } catch (error) {
-          if (disposed) return;
-          panelLog('dsh-zotero panel: context.share failed: ' + messageOf(error));
-          setStatus(stringFrom('contextShareFailed', 'Failed to attach context; sent anyway'));
-        }
-      }
-
-      if (disposed) return;
-      // (b)+(c) optimistic user bubble first so the UI answers instantly;
-      // the prompt is issued immediately after.
+      // (a) optimistic user bubble first so the UI answers instantly; the
+      // quote bookkeeping resets because the composer is now empty.
       appendMessage('user', text);
       setComposerText('');
+      autoQuote = null;
       running = true;
       updateComposerState();
 
       try {
+        // (b) the quote (if any) is inside `text`, so it reaches the model
+        // as part of this turn.
         await rpc('session.prompt', {
           sessionId: sessionId,
           mode: 'queue',
@@ -2515,12 +2558,7 @@
       sessionBar.appendChild(sessionSelectEl);
       sessionBar.appendChild(newChatEl);
 
-      // 2. Context row: attach button, replaced by a chip while staged.
-      contextBarEl = xulNode('hbox', 'dsh-ui-context');
-      contextBarEl.setAttribute('align', 'center');
-      attachEl = button('dsh-ui-attach', 'attachContext', 'Attach current context');
-
-      // 3. Transcript: HTML surface so flex/scroll/textContent behave.
+      // 2. Transcript: HTML surface so flex/scroll/textContent behave.
       messagesEl = htmlNode('div', 'dsh-ui-messages');
       messagesEl.setAttribute('flex', '1');
       messagesEl.style.flex = '1 1 auto';
@@ -2530,11 +2568,12 @@
       bannerEl = textDiv('dsh-ui-banner', '');
       emptyEl = textDiv('dsh-ui-empty', stringFrom('emptyChat', 'Start a new conversation'));
 
-      // 4. Status line.
+      // 3. Status line.
       statusEl = xulNode('description', 'dsh-ui-status');
       statusEl.textContent = statusText;
 
-      // 5. Composer: textarea + 发送/停止.
+      // 4. Composer: textarea + 发送/停止. Reader selections are pulled into
+      // this box automatically as `> quote` blocks (see pollReaderSelection).
       composerEl = xulNode('hbox', 'dsh-ui-composer');
       composerEl.setAttribute('align', 'end');
       inputEl = htmlNode('textarea', 'dsh-ui-input');
@@ -2547,7 +2586,6 @@
       composerEl.appendChild(sendEl);
 
       rootEl.appendChild(sessionBar);
-      rootEl.appendChild(contextBarEl);
       rootEl.appendChild(messagesEl);
       rootEl.appendChild(statusEl);
       rootEl.appendChild(composerEl);
@@ -2569,11 +2607,6 @@
         if (value === '' || value === currentSessionId) return;
         void selectSession(value).catch(function (error) {
           panelLog('dsh-zotero panel: session switch failed: ' + messageOf(error));
-        });
-      });
-      listen(attachEl, 'command', function () {
-        void handleAttach().catch(function (error) {
-          panelLog('dsh-zotero panel: attach-context failed: ' + messageOf(error));
         });
       });
       listen(sendEl, 'command', function () {
@@ -2600,7 +2633,6 @@
 
       // Re-apply model state to the fresh chrome.
       renderSessions();
-      renderContext();
       updateHeading();
       updateBanner();
       updateComposerState();
@@ -2629,6 +2661,9 @@
       }
       container.replaceChildren();
       buildUi();
+      // Auto-quote loop (reader selection -> composer). Idempotent across
+      // redraws; only the first render starts it.
+      startSelectionPoll();
 
       if (!initialized) {
         initialized = true;
@@ -2648,29 +2683,14 @@
     }
 
     /**
-     * Live element map for tests and diagnostics. `chip` is non-null only
-     * while a context is staged.
+     * Live element map for tests and diagnostics.
      * @returns {object}
      */
     function getElements() {
-      var chip = null;
-      if (contextBarEl) {
-        var children = contextBarEl.children || [];
-        for (var i = 0; i < children.length; i++) {
-          var names = children[i].className || '';
-          if (typeof names === 'string' && names.indexOf('dsh-ui-chip') !== -1) {
-            chip = children[i];
-            break;
-          }
-        }
-      }
       return {
         root: rootEl,
         sessionSelect: sessionSelectEl,
         newChat: newChatEl,
-        context: contextBarEl,
-        attach: attachEl,
-        chip: chip,
         messages: messagesEl,
         heading: headingEl,
         banner: bannerEl,
@@ -2701,6 +2721,7 @@
         }
       }
       statusTimer = null;
+      stopSelectionPoll();
 
       if (typeof unsubscribeEvents === 'function') {
         try {
@@ -2728,7 +2749,8 @@
       sessions = [];
       currentSessionId = null;
       currentTitle = '';
-      pendingContext = null;
+      lastReaderSelection = '';
+      autoQuote = null;
 
       try {
         container.replaceChildren();

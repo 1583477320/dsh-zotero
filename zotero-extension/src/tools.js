@@ -1085,16 +1085,43 @@
       }
     }
 
-    /** Current text selection in the reader chrome iframe. */
+    /**
+     * Current selection in the reader.
+     *
+     * `reader._iframeWindow` is reader.html (the chrome page); PDF.js and the
+     * EPUB view render their text in a NESTED iframe, so their selections are
+     * invisible to `reader.html.getSelection()`. Read the internal primary
+     * view first — Zotero itself dispatches pointer events into
+     * `_primaryView._iframeWindow` — then fall back to the chrome window for
+     * note readers, whose content lives there directly.
+     * @param {object} reader - active reader.
+     * @returns {string} selected text, or '' when nothing is selected.
+     */
     function getReaderSelection(reader) {
+      var windows = [];
       try {
-        var win = reader._iframeWindow;
-        if (!win || typeof win.getSelection !== 'function') return '';
-        var selection = win.getSelection();
-        return selection ? String(selection.toString()) : '';
+        var view = reader && reader._internalReader && reader._internalReader._primaryView;
+        if (view && view._iframeWindow) windows.push(view._iframeWindow);
       } catch (_error) {
-        return '';
+        // internal reader not ready; the chrome fallback still applies
       }
+      try {
+        if (reader && reader._iframeWindow) windows.push(reader._iframeWindow);
+      } catch (_error) {
+        // no readable window at all
+      }
+      for (var i = 0; i < windows.length; i++) {
+        try {
+          var win = windows[i];
+          if (!win || typeof win.getSelection !== 'function') continue;
+          var selection = win.getSelection();
+          var text = selection ? String(selection.toString()) : '';
+          if (text.trim() !== '') return text;
+        } catch (_error) {
+          // a torn-down iframe must not hide a selection elsewhere
+        }
+      }
+      return '';
     }
 
     /**

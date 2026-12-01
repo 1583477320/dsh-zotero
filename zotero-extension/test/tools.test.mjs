@@ -822,3 +822,48 @@ test('describeObject names the shape an unexpected value actually has', () => {
   const opaque = Object.create(null);
   assert.ok(ns.tools.describeObject(opaque).includes('[object Object]'));
 });
+
+test('facade.getReaderSelection prefers the internal view window (PDF/EPUB)', () => {
+  // Regression for a live blind spot: reader._iframeWindow is reader.html,
+  // whose document never contains a PDF selection — only the nested viewer
+  // iframe does. Zotero itself dispatches pointer events into that window.
+  const facade = ns.tools.createZoteroFacade({ Zotero: {} });
+  const viewWin = { getSelection: () => ({ toString: () => 'pdf view selection' }) };
+  const chromeWin = { getSelection: () => ({ toString: () => 'chrome selection' }) };
+  const reader = {
+    _internalReader: { _primaryView: { _iframeWindow: viewWin } },
+    _iframeWindow: chromeWin,
+  };
+
+  assert.equal(facade.getReaderSelection(reader), 'pdf view selection');
+
+  // An empty view selection falls through to the next window.
+  const emptyViewWin = { getSelection: () => ({ toString: () => '   ' }) };
+  assert.equal(
+    facade.getReaderSelection({
+      _internalReader: { _primaryView: { _iframeWindow: emptyViewWin } },
+      _iframeWindow: chromeWin,
+    }),
+    'chrome selection',
+  );
+
+  // A reader with no internal reader (note view) uses the chrome window.
+  assert.equal(facade.getReaderSelection({ _iframeWindow: chromeWin }), 'chrome selection');
+});
+
+test('facade.getReaderSelection tolerates a torn-down view and returns empty', () => {
+  const facade = ns.tools.createZoteroFacade({ Zotero: {} });
+  assert.equal(
+    facade.getReaderSelection({
+      _internalReader: {
+        _primaryView: {
+          _iframeWindow: { getSelection() { throw new Error('iframe gone'); } },
+        },
+      },
+      _iframeWindow: { getSelection: () => null },
+    }),
+    '',
+  );
+  assert.equal(facade.getReaderSelection(null), '');
+  assert.equal(facade.getReaderSelection({ _iframeWindow: null }), '');
+});
