@@ -2215,26 +2215,38 @@ test('the composer gains an icon-only 添加图片 button and a collapsed chip b
   assert.equal(els.imageButton.getAttribute('aria-label'), '添加图片');
   assert.equal(els.imageButton.getAttribute('title'), '添加图片');
   assert.equal(els.imageButton.textContent, '', 'icon-only: no text label');
-  assert.equal(els.imageButton.parentNode, els.composerControls,
-    'controls sit BELOW the textarea in their own row (dsh-browser layout)');
-  // Composer box: textarea on top, controls row underneath.
-  assert.equal(els.composer.children[0], els.input);
-  assert.equal(els.composer.children[1], els.composerControls);
-  assert.equal(els.composerControls.parentNode, els.composer);
-  // Controls row order: model, permission, image, send.
-  assert.equal(els.composerControls.children[0], els.modelControl);
-  assert.equal(els.composerControls.children[1], els.permissionControl);
-  assert.equal(els.composerControls.children[2], els.imageButton);
-  assert.equal(els.composerControls.children[3], els.send);
+
+  // dsh-browser exact layout. Identity checks (not assert.equal) because this
+  // fixture's failure-formatting path walks the cyclic FakeNode->document
+  // graph and dies with a RangeError when two nodes differ.
+  assert.ok(els.imageButton.parentNode === els.composerActionsStart,
+    'image button lives in the box actions row, left of the hint');
+  assert.ok(els.composerActionsStart.parentNode === els.composerActions);
+  assert.ok(els.composerActions.parentNode === els.composer);
+  assert.ok(els.send.parentNode === els.composerActions,
+    'send sits at the right end of the same actions row');
+
+  // Box interior: quote strip, draft-image strip, textarea, actions row.
+  assert.equal(els.composer.children.length, 4);
+  assert.ok(els.composer.children[0] === els.quoteBar, 'quote strip inside the box');
+  assert.ok(els.composer.children[1] === els.imageBar, 'image strip inside the box');
+  assert.ok(els.composer.children[2] === els.input);
+  assert.ok(els.composer.children[3] === els.composerActions);
+
+  // Below the box, on the canvas: permission then model.
+  assert.ok(els.composerControls.parentNode === els.root);
+  assert.equal(els.composerControls.children.length, 2);
+  assert.ok(els.composerControls.children[0] === els.permissionControl);
+  assert.ok(els.composerControls.children[1] === els.modelControl);
 
   assert.ok(els.imageBar, 'chip bar exists');
   assert.equal(els.imageBar.getAttribute('collapsed'), 'true', 'bar starts collapsed');
   assert.equal(draftChips(f).length, 0);
-  assert.equal(els.imageBar.parentNode, els.root);
 
   // The icon and the 48px geometry live in the injected stylesheet.
   assert.ok(f.uiModule.STYLESHEET.includes('.dsh-ui-image-button'));
   assert.ok(f.uiModule.STYLESHEET.includes('max-height: 48px'));
+  f.ui.dispose();
 });
 
 test('picking one image renders a draft chip whose thumbnail src is a data URI', async () => {

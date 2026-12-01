@@ -394,6 +394,7 @@
       newChat: '＋ 新对话',
       sessionPlaceholder: '选择会话…',
       composerPlaceholder: '输入消息…',
+      composerHelp: 'Enter 发送 · Shift+Enter 换行',
       send: '发送',
       stop: '停止',
       notReady: '连接尚未就绪，请稍候…',
@@ -447,6 +448,7 @@
       newChat: '＋ New chat',
       sessionPlaceholder: 'Select a session…',
       composerPlaceholder: 'Type a message…',
+      composerHelp: 'Enter to send · Shift+Enter for a newline',
       send: 'Send',
       stop: 'Stop',
       notReady: 'Bridge not ready yet; please wait…',
@@ -1197,32 +1199,63 @@
     '  max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
     '}',
     '.dsh-ui-user-words { white-space: pre-wrap; overflow-wrap: anywhere; }',
-    // -- composer (rounded dsh box) -----------------------------------------
+    // -- composer (dsh-browser .composer-box + .composer-controls) ------------
     '.dsh-ui-composer {',
-    '  margin: 6px 10px 10px 10px;',
-    '  padding: 6px 6px 6px 6px;',
+    '  margin: 8px 12px 0 12px;',
+    '  padding: 0; overflow: hidden;',
     '  background-color: var(--surface);',
     '  border: 1px solid var(--line-strong); border-radius: 17px;',
     '  box-shadow: var(--shadow);',
     '}',
-    // Controls row UNDER the textarea, inside the rounded box (dsh-browser
-    // original). pack="end" in the DOM right-aligns it; this rule only
-    // separates it from the textarea and keeps it inside the padding.
+    '.dsh-ui-composer:focus-within {',
+    '  border-color: #aebcff;',
+    '  box-shadow: 0 0 0 3px rgba(77, 107, 254, 0.1), var(--shadow);',
+    '}',
+    '.dsh-ui-composer-actions {',
+    '  display: flex; min-height: 37px; align-items: center;',
+    '  justify-content: space-between; gap: 8px;',
+    '  padding: 4px 6px 6px 13px;',
+    '}',
+    '.dsh-ui-composer-actions-start {',
+    '  display: flex; min-width: 0; align-items: center; gap: 7px;',
+    '}',
+    '.dsh-ui-composer-help {',
+    '  overflow: hidden; color: var(--faint); font-size: 9.5px; line-height: 1;',
+    '  text-overflow: ellipsis; white-space: nowrap;',
+    '}',
+    // Below the box, on the canvas: permission then model.
     '.dsh-ui-composer-controls {',
-    '  padding: 4px 4px 2px 6px; align-items: center;',
-    '  border-top: 1px solid var(--line); margin-top: 4px;',
+    '  display: flex; flex-wrap: wrap; align-items: center;',
+    '  gap: 6px; margin: 8px 12px 12px 12px; padding: 0 2px;',
     '}',
     '.dsh-ui-input {',
-    '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 44px; max-height: 140px;',
-    '  resize: vertical; box-sizing: border-box; font-size: 13px;',
-    '  font-family: inherit; padding: 6px 2px;',
+    '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 55px; max-height: 150px;',
+    '  resize: none; box-sizing: border-box; font-size: 12.5px; line-height: 1.5;',
+    '  font-family: inherit; padding: 12px 13px 7px;',
     '  border: 0; outline: none;',
     '  background: transparent; color: var(--ink);',
     '}',
     '.dsh-ui-input:disabled { background: transparent; color: var(--faint); }',
+    // Both actions-row buttons are the same blue square (dsh-browser paints
+    // `.composer-actions button` uniformly); the ×-style quiet look belongs
+    // to the below-box chips, not here.
+    '.dsh-ui-composer-actions .dsh-ui-image-button,',
+    '.dsh-ui-composer-actions .dsh-ui-send {',
+    '  width: 30px; height: 30px; min-width: 30px; min-height: 30px;',
+    '  margin-left: 0; border-radius: 10px;',
+    '  background-color: var(--blue); border-color: var(--blue);',
+    '  box-shadow: 0 4px 10px rgba(77, 107, 254, 0.22);',
+    '}',
+    '.dsh-ui-composer-actions .dsh-ui-image-button:hover:not(:disabled),',
+    '.dsh-ui-composer-actions .dsh-ui-send:hover:not(:disabled) {',
+    '  background-color: var(--blue-hover); border-color: var(--blue-hover);',
+    '}',
+    '.dsh-ui-composer-actions .dsh-ui-image-button:disabled {',
+    '  background-color: var(--blue); border-color: var(--blue); opacity: 0.4;',
+    '}',
     // -- image attachments (R2) --------------------------------------------
-    // The 添加图片 control: icon-only like the send button, but quiet
-    // (transparent surface, blue glyph) so it reads as a secondary action.
+    // Base icon-only 添加图片 rule; the actions-row scope above upgrades it to
+    // the blue send twin. Kept quiet-compatible for any future placement.
     '.dsh-ui-image-button {',
     '  -moz-appearance: none; appearance: none;',
     '  cursor: pointer; padding: 0; margin-left: 5px;',
@@ -1792,8 +1825,13 @@
     var statusEl = null;
     /** pending-quote card, collapsed while no selection is attached */
     var quoteBarEl = null;
+    /** rounded composer box (dsh-browser .composer-box) */
     var composerEl = null;
-    /** controls row beneath the textarea: model, permission, image, send */
+    /** actions row INSIDE the box: [attachment + help] ... [send/stop] */
+    var composerActionsEl = null;
+    var composerActionsStartEl = null;
+    var composerHelpEl = null;
+    /** row BELOW the box (canvas): permission, model chips */
     var composerControlsEl = null;
     var inputEl = null;
     /** draft-image chip bar (collapsed while the draft is empty) */
@@ -5027,18 +5065,18 @@
       statusEl = xulNode('description', 'dsh-ui-status');
       statusEl.textContent = statusText;
 
-      // 3b. Pending-quote card (collapsed until a reader selection attaches).
+      // 3b. Pending-quote card + draft-image chips: created first, mounted
+      // INSIDE the composer box above the textarea (dsh-browser order:
+      // SelectionQuote -> draft-images -> textarea -> actions).
       quoteBarEl = xulNode('vbox', 'dsh-ui-quote-bar');
       quoteBarEl.setAttribute('collapsed', 'true');
-
-      // 3c. Draft-image chip bar (collapsed until images are staged).
       imageBarEl = xulNode('vbox', 'dsh-ui-image-bar');
       imageBarEl.setAttribute('collapsed', 'true');
 
-      // 4. Composer: dsh-browser's vertical rounded box — textarea on top,
-      // a controls row underneath (model, permission, image, send). The
-      // textarea holds only the user's own words; a reader quote lives in
-      // the card above the box, staged images in the bar above that.
+      // 4. Composer box (dsh-browser .composer-box): rounded white surface,
+      // overflow clipped so quote/image strips tuck under the corners. The
+      // textarea holds only the user's own words; the model/permission chips
+      // live BELOW the box, not inside it.
       composerEl = xulNode('vbox', 'dsh-ui-composer');
       composerEl.setAttribute('orient', 'vertical');
       inputEl = htmlNode('textarea', 'dsh-ui-input');
@@ -5047,7 +5085,7 @@
         stringFrom('composerPlaceholder', 'Type a message…'));
       inputEl.style.flex = '1 1 auto';
       // R3/R4 session controls: each chip owns an absolutely-positioned popup
-      // that hangs above the controls row (dsh-browser's composer footer).
+      // that hangs above its anchor in the below-box controls row.
       modelControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-model-wrap');
       modelChipEl = htmlNode('button', 'dsh-ui-model');
       modelMenuEl = htmlNode('div', 'dsh-ui-control-menu');
@@ -5076,9 +5114,9 @@
       // Hidden until session.projections advertises a `permissions` value.
       permissionControlEl.setAttribute('collapsed', 'true');
       permissionControlEl.style.display = 'none';
-      // Icon-only (user requirement): the glyph is a CSS background-image, so
-      // it paints regardless of font inheritance; aria-label + title carry
-      // the accessible name and the tooltip.
+
+      // Icon-only 添加图片 inside the box's actions row (dsh-browser paints
+      // every actions-row button as the same blue square as send).
       imageButtonEl = htmlNode('button', 'dsh-ui-image-button');
       try { imageButtonEl.setAttribute('type', 'button'); } catch (_error) {}
       imageButtonEl.setAttribute('aria-label',
@@ -5086,24 +5124,38 @@
       imageButtonEl.setAttribute('title', stringFrom('addImage', 'Add image'));
       imageButtonEl.textContent = '';
       sendEl = button('dsh-ui-send', 'send', 'Send');
-      // Controls row BELOW the textarea, inside the same rounded box — the
-      // dsh-browser original layout the user asked to match.
+
+      // Actions row INSIDE the box, beneath the textarea: attachment + hint
+      // on the left, send/stop pushed right (space-between).
+      composerActionsEl = xulNode('hbox', 'dsh-ui-composer-actions');
+      composerActionsEl.setAttribute('align', 'center');
+      composerActionsStartEl = xulNode('hbox', 'dsh-ui-composer-actions-start');
+      composerActionsStartEl.setAttribute('align', 'center');
+      composerHelpEl = xulNode('description', 'dsh-ui-composer-help');
+      composerHelpEl.textContent = stringFrom('composerHelp',
+        'Enter 发送 · Shift+Enter 换行');
+      composerActionsStartEl.appendChild(imageButtonEl);
+      composerActionsStartEl.appendChild(composerHelpEl);
+      composerActionsEl.appendChild(composerActionsStartEl);
+      composerActionsEl.appendChild(sendEl);
+
+      // Controls row BELOW the box, on the canvas (dsh-browser .composer-controls).
       composerControlsEl = xulNode('hbox', 'dsh-ui-composer-controls');
       composerControlsEl.setAttribute('align', 'center');
-      composerControlsEl.setAttribute('pack', 'end');
-      composerControlsEl.appendChild(modelControlEl);
       composerControlsEl.appendChild(permissionControlEl);
-      composerControlsEl.appendChild(imageButtonEl);
-      composerControlsEl.appendChild(sendEl);
+      composerControlsEl.appendChild(modelControlEl);
+
+      // Box interior: quote strip, image strip, textarea, actions row.
+      composerEl.appendChild(quoteBarEl);
+      composerEl.appendChild(imageBarEl);
       composerEl.appendChild(inputEl);
-      composerEl.appendChild(composerControlsEl);
+      composerEl.appendChild(composerActionsEl);
 
       rootEl.appendChild(sessionBar);
       rootEl.appendChild(messagesEl);
       rootEl.appendChild(statusEl);
-      rootEl.appendChild(quoteBarEl);
-      rootEl.appendChild(imageBarEl);
       rootEl.appendChild(composerEl);
+      rootEl.appendChild(composerControlsEl);
       container.appendChild(rootEl);
 
       // Chrome listeners (approval-card listeners live on their own nodes).
@@ -5269,6 +5321,9 @@
         quoteBar: quoteBarEl,
         imageBar: imageBarEl,
         composer: composerEl,
+        composerActions: composerActionsEl,
+        composerActionsStart: composerActionsStartEl,
+        composerHelp: composerHelpEl,
         composerControls: composerControlsEl,
         input: inputEl,
         imageButton: imageButtonEl,
@@ -5394,6 +5449,11 @@
       }
       modelChipEl = null;
       permissionChipEl = null;
+      composerActionsEl = null;
+      composerActionsStartEl = null;
+      composerHelpEl = null;
+      composerControlsEl = null;
+      quoteBarEl = null;
 
       win = null;
 
