@@ -466,7 +466,15 @@ function makePanelClient(script = defaultScript) {
       return unsubscribeCount;
     },
     rpc(method, payload, options) {
-      calls.push({ method, payload: toHost(payload), options: toHost(options) });
+      // `payload` is the vm-realm object exactly as the panel built it:
+      // `toHost` above drops `undefined` keys, so a strict "reasoningEffort
+      // must be ABSENT, not undefined" assertion has to read this raw copy.
+      calls.push({
+        method,
+        payload: toHost(payload),
+        rawPayload: payload,
+        options: toHost(options),
+      });
       return Promise.resolve().then(() => script(method, payload));
     },
     respond(rpcId, result) {
@@ -813,6 +821,149 @@ function callsWith(fixture, method) {
   return fixture.panelClient.calls
     .map((call, index) => ({ ...call, index }))
     .filter((call) => call.method === method);
+}
+
+// ---------------------------------------------------------------------------
+// R3/R4 session-control fixtures
+// ---------------------------------------------------------------------------
+
+/** A coded rejection shaped like the Host's `RemoteError`. */
+function rpcFailure(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/**
+ * Script router for the model/permission controls.
+ *
+ * An override may be a plain value (returned as-is) or a function of the
+ * rpc payload (called, so it may throw or return a rejected promise). Every
+ * method not overridden falls back to {@link defaultScript}, which is what
+ * keeps the surrounding chat behaviour intact.
+ */
+function controlsScript(overrides = {}) {
+  return (method, payload) => {
+    if (Object.prototype.hasOwnProperty.call(overrides, method)) {
+      const entry = overrides[method];
+      return typeof entry === 'function' ? entry(payload) : entry;
+    }
+    return defaultScript(method, payload);
+  };
+}
+
+/** `session.modelCatalog` payload: groups, badges, reasoning metadata. */
+const MODEL_CATALOG_FIXTURE = {
+  default: { provider: 'deepseek', model: 'deepseek-chat' },
+  routableProviders: ['deepseek', 'openai'],
+  groups: [
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      models: [
+        {
+          id: 'deepseek-chat',
+          name: 'DeepSeek Chat',
+          reasoning: { efforts: [{ id: 'low', name: 'Low' }] },
+        },
+        {
+          id: 'deepseek-reasoner',
+          name: 'DeepSeek Reasoner',
+          badge: { text: 'BETA' },
+          reasoning: {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'high', name: 'High', description: 'deeper thinking' },
+            ],
+            defaultEffort: 'high',
+          },
+        },
+      ],
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      models: [{ id: 'gpt-5', name: 'GPT-5' }],
+    },
+  ],
+};
+
+/** `permissionPresets.catalog`: full options vs. default-writable options. */
+const PERMISSION_CATALOG_FIXTURE = {
+  options: [
+    { value: 'read-only', name: 'Read only' },
+    { value: 'workspace-write', name: 'Workspace write' },
+    { value: 'danger-full-access', name: 'Full access' },
+    { value: 'auto', name: 'Auto', description: 'Host-driven' },
+    { value: 'custom', name: 'Custom' },
+  ],
+  defaultOptions: [
+    { value: 'read-only', name: 'Read only' },
+    { value: 'workspace-write', name: 'Workspace write' },
+    { value: 'danger-full-access', name: 'Full access' },
+  ],
+  defaultPreset: 'danger-full-access',
+};
+
+/** `settings.describe`: two namespaces so the revision source is testable. */
+const DESCRIBE_FIXTURE = {
+  writable: true,
+  hasDocument: true,
+  namespaces: [
+    { ns: 'models', revision: 99, value: { defaultPreset: 'irrelevant' } },
+    { ns: 'permission', revision: 7, value: { defaultPreset: 'danger-full-access' } },
+  ],
+};
+
+/** `settings.describe` after a successful `defaultPreset` mutate. */
+const DESCRIBE_AFTER_FIXTURE = {
+  writable: true,
+  hasDocument: true,
+  namespaces: [
+    { ns: 'permission', revision: 8, value: { defaultPreset: 'read-only' } },
+  ],
+};
+
+/**
+ * A `session.projections` response. Omitted keys are ABSENT from `values`,
+ * which is how the Host signals "this projection is not registered".
+ */
+function projectionsFixture({ modelSelection, permissions } = {}) {
+  const values = {};
+  if (modelSelection !== undefined) values.modelSelection = modelSelection;
+  if (permissions !== undefined) values.permissions = permissions;
+  return { kind: 'sequenced', asOfSeq: 4, values };
+}
+
+/** The permission row carrying one preset key. */
+function permissionRow(fixture, value) {
+  const menu = fixture.ui.getElements().permissionMenu;
+  const rows = findByClass(menu, 'dsh-ui-control-row');
+  const row = rows.find((candidate) => candidate.getAttribute('data-permission') === value);
+  assert.ok(row, `expected a permission row for "${value}"`);
+  return row;
+}
+
+/** The model/effort row naming one provider + model + effort. */
+function modelRow(fixture, modelId, effort) {
+  const menu = fixture.ui.getElements().modelMenu;
+  const rows = findByClass(menu, 'dsh-ui-control-row');
+  const row = rows.find((candidate) =>
+    candidate.getAttribute('data-model-id') === modelId
+    && (candidate.getAttribute('data-effort') || '') === (effort || ''));
+  assert.ok(row, `expected a model row for "${modelId}" / effort "${effort || ''}"`);
+  return row;
+}
+
+/** The reasoning-effort row under one model (`''` is the provider default). */
+function effortRow(fixture, modelId, effort) {
+  const menu = fixture.ui.getElements().modelMenu;
+  const rows = findByClass(menu, 'dsh-ui-control-effort');
+  const row = rows.find((candidate) =>
+    candidate.getAttribute('data-model-id') === modelId
+    && (candidate.getAttribute('data-effort') || '') === (effort || ''));
+  assert.ok(row, `expected an effort row for "${modelId}" / "${effort || ''}"`);
+  return row;
 }
 
 // ===========================================================================
@@ -1775,8 +1926,17 @@ test('STRINGS zh and en differ, and stringsForLocale maps locales as documented'
   const zh = uiModule.STRINGS.zh;
   const en = uiModule.STRINGS.en;
 
-  for (const key of ['newChat', 'send', 'stop', 'promptFailed', 'sessionCreateFailed']) {
+  for (const key of [
+    'newChat', 'send', 'stop', 'promptFailed', 'sessionCreateFailed',
+    // R3/R4 session controls: every user-facing control string must exist in
+    // both tables and read differently per locale.
+    'selectModel', 'loadingModels', 'modelUnavailable', 'permissionUnavailable',
+    'permissionReadOnly', 'permissionDefaultSaved', 'permissionSwitchNote',
+    'defaultPermission', 'defaultReasoning', 'loadingPermissions',
+  ]) {
     assert.notEqual(zh[key], en[key], `key ${key} should differ between locales`);
+    assert.equal(typeof zh[key], 'string', `zh.${key} must be a string`);
+    assert.equal(typeof en[key], 'string', `en.${key} must be a string`);
   }
 
   assert.equal(uiModule.stringsForLocale('en-US'), en);
@@ -2056,9 +2216,14 @@ test('the composer gains an icon-only 添加图片 button and a collapsed chip b
   assert.equal(els.imageButton.getAttribute('title'), '添加图片');
   assert.equal(els.imageButton.textContent, '', 'icon-only: no text label');
   assert.equal(els.imageButton.parentNode, els.composer);
-  // Composer order: input, image button, send.
-  assert.equal(els.composer.children[1], els.imageButton);
-  assert.equal(els.composer.children[2], els.send);
+  // Composer order: input, model chip, permission chip, image button, send.
+  // The two session-control anchors sit left of the icon buttons; the image
+  // button and send button keep their R2 order relative to each other.
+  assert.equal(els.composer.children[0], els.input);
+  assert.equal(els.composer.children[1], els.modelControl);
+  assert.equal(els.composer.children[2], els.permissionControl);
+  assert.equal(els.composer.children[3], els.imageButton);
+  assert.equal(els.composer.children[4], els.send);
 
   assert.ok(els.imageBar, 'chip bar exists');
   assert.equal(els.imageBar.getAttribute('collapsed'), 'true', 'bar starts collapsed');
@@ -2520,4 +2685,655 @@ test('the exported validator enforces every image limit with a single error key'
   const bytes = new Uint8Array([1, 2, 3, 4, 5]);
   assert.equal(m.bytesToBase64(bytes), Buffer.from(bytes).toString('base64'));
   assert.equal(m.bytesToBase64(new Uint8Array([])), '');
+});
+
+// ===========================================================================
+// 9. session controls (R3 model selection + R4 permission presets)
+// ===========================================================================
+
+test('the model chip is anchored in the composer and starts at 「选择模型」; the permission chip stays hidden', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({}),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  const chip = els.modelChip;
+  assert.ok(chip, 'the composer gains a model chip');
+  assert.ok(String(chip.className).includes('dsh-ui-model'));
+  assert.equal(chip.getAttribute('type'), 'button');
+  assert.equal(chip.getAttribute('aria-haspopup'), 'listbox');
+  assert.equal(chip.getAttribute('aria-expanded'), 'false');
+  assert.equal(controlLabel(chip), '选择模型');
+  assert.equal(chip.disabled, false, 'a ready session may open the catalog');
+  assert.ok(String(els.modelControl.className).includes('dsh-ui-control-wrap'),
+    'the chip and its popup share one positioning anchor');
+
+  const projections = callsWith(f, 'session.projections');
+  assert.equal(projections.length, 1, 'one projections read after selectSession');
+  assert.deepEqual(projections[0].payload, { sessionId: 's1' });
+  assert.equal(els.permissionControl.style.display, 'none',
+    'the permission chip must not exist visually before projections advertise it');
+  assert.equal(els.permissionControl.getAttribute('collapsed'), 'true');
+  assert.equal(els.permissionMenu.style.display, 'none');
+  assert.equal(els.permissionChip.disabled, true);
+});
+
+test('the first model-chip click lazily loads the catalog and renders groups, models and reasoning efforts', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: null, lastUsed: null },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(controlLabel(els.modelChip), '选择模型', 'no selection and no catalog yet');
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 0, 'the catalog is lazy');
+
+  els.modelChip.dispatch('click');
+  await flush();
+
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 1, 'one load per opened menu');
+  assert.deepEqual(callsWith(f, 'session.modelCatalog')[0].payload, {});
+  assert.equal(els.modelChip.getAttribute('aria-expanded'), 'true');
+  assert.equal(els.modelMenu.style.display, '', 'the popup is visible');
+
+  const titles = findByClass(els.modelMenu, 'dsh-ui-control-group-title')
+    .map((node) => node.textContent);
+  assert.deepEqual(titles, ['DeepSeek', 'OpenAI'], 'each group becomes a section title');
+
+  const models = findByClass(els.modelMenu, 'dsh-ui-control-model');
+  assert.deepEqual(models.map((node) => node.getAttribute('data-model-id')),
+    ['deepseek-chat', 'deepseek-reasoner', 'gpt-5']);
+  assert.equal(models.every((node) => node.getAttribute('role') === 'option'), true);
+
+  const efforts = findByClass(els.modelMenu, 'dsh-ui-control-effort');
+  assert.equal(efforts.length, 4, 'reasoning models list their effort levels underneath');
+  assert.deepEqual(
+    efforts.filter((node) => node.getAttribute('data-effort') === '')
+      .map((node) => node.getAttribute('data-model-id')),
+    ['deepseek-chat'], 'a model without defaultEffort gets an empty-effort default row');
+  assert.equal(effortRow(f, 'deepseek-chat', '').textContent, '默认');
+
+  // Once the catalog exists the chip can spell out the deployment default.
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat');
+
+  // The current effective selection is the selected model row...
+  assert.equal(modelRow(f, 'deepseek-chat', '').getAttribute('dsh-selected'), 'true');
+  assert.equal(modelRow(f, 'deepseek-chat', '').getAttribute('aria-selected'), 'true');
+  assert.equal(modelRow(f, 'deepseek-reasoner', '').hasAttribute('dsh-selected'), false);
+
+  // ...and the adapter default is marked on every reasoning model.
+  assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('dsh-default'), 'true');
+  assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('data-default-label'), '默认');
+  assert.equal(effortRow(f, 'deepseek-reasoner', 'high').getAttribute('dsh-default'), 'true');
+  assert.equal(effortRow(f, 'deepseek-reasoner', 'low').hasAttribute('dsh-default'), false);
+  assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('dsh-selected'), 'true',
+    'an absent effort on the selected route is its own selected value');
+  assert.equal(effortRow(f, 'deepseek-chat', 'low').hasAttribute('dsh-selected'), false);
+});
+
+test('choosing another model sends the exact selectModel payload and repaints the chip', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({}),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'session.selectModel': () => ({ selected: { provider: 'openai', model: 'gpt-5' } }),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.modelChip.dispatch('click');
+  await flush();
+  modelRow(f, 'gpt-5', '').dispatch('click');
+  await flush();
+
+  const calls = callsWith(f, 'session.selectModel');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].payload, { sessionId: 's1', provider: 'openai', model: 'gpt-5' });
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0].rawPayload, 'reasoningEffort'), false,
+    'an omitted effort must be absent, not an own key set to undefined');
+  assert.equal(controlLabel(els.modelChip), 'GPT-5');
+  assert.equal(els.modelChip.getAttribute('aria-expanded'), 'false', 'a choice closes the menu');
+  assert.equal(els.modelMenu.style.display, 'none');
+  assert.equal(callsWith(f, 'settings.describe').length, 0,
+    'model selection never reaches the settings namespace');
+});
+
+test('choosing a reasoning effort includes reasoningEffort in the selectModel payload', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: {
+        next: { provider: 'deepseek', model: 'deepseek-reasoner' },
+        lastUsed: null,
+      },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'session.selectModel': (payload) => ({ selected: {
+      provider: payload.provider,
+      model: payload.model,
+      reasoningEffort: payload.reasoningEffort,
+    } }),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(controlLabel(els.modelChip), 'deepseek-reasoner',
+    'before the lazy load the raw model id is all the chip can say');
+  els.modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · High',
+    'the model reasoning defaultEffort resolves the label');
+
+  effortRow(f, 'deepseek-reasoner', 'low').dispatch('click');
+  await flush();
+
+  const calls = callsWith(f, 'session.selectModel');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].payload, {
+    sessionId: 's1',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    reasoningEffort: 'low',
+  });
+  assert.equal(calls[0].rawPayload.reasoningEffort, 'low');
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · Low');
+});
+
+test('the provider-default effort row omits reasoningEffort from the payload', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: {
+        next: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'low' },
+        lastUsed: null,
+      },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'session.selectModel': () => ({ selected: { provider: 'deepseek', model: 'deepseek-chat' } }),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat · Low');
+
+  effortRow(f, 'deepseek-chat', '').dispatch('click');
+  await flush();
+
+  const calls = callsWith(f, 'session.selectModel');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].payload,
+    { sessionId: 's1', provider: 'deepseek', model: 'deepseek-chat' },
+    'the default row asks for adapter-default effort, so the key is omitted');
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[0].rawPayload, 'reasoningEffort'), false);
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat');
+});
+
+test('a failed selectModel rolls the chip back and reports `${code}: ${message}`', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: {
+        next: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' },
+        lastUsed: null,
+      },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'session.selectModel': () => {
+      throw rpcFailure('session/model-unavailable', 'provider has no key');
+    },
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · Low');
+
+  modelRow(f, 'gpt-5', '').dispatch('click');
+  await flush();
+
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · Low', 'the chip rolls back');
+  assert.equal(els.status.textContent, 'session/model-unavailable: provider has no key');
+  assert.equal(els.modelChip.disabled, false, 'the chip re-enables after the failure');
+  assert.equal(els.modelChip.getAttribute('aria-expanded'), 'true',
+    'a failed choice leaves the menu open so the user can retry');
+});
+
+test('modelSelection.next wins over lastUsed', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: {
+        next: { provider: 'deepseek', model: 'deepseek-reasoner' },
+        lastUsed: { provider: 'openai', model: 'gpt-5' },
+      },
+    }),
+  }) });
+  await f.ui.render();
+  await flush();
+  assert.equal(controlLabel(f.ui.getElements().modelChip), 'deepseek-reasoner');
+});
+
+test('with no next/lastUsed the catalog default becomes the chip label after the lazy load', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: null, lastUsed: null },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+  assert.equal(controlLabel(f.ui.getElements().modelChip), '选择模型');
+
+  f.ui.getElements().modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(f.ui.getElements().modelChip), 'DeepSeek Chat',
+    'the catalog default is the fallback selection');
+});
+
+test('switching sessions re-reads projections and repaints both chips', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': ({ sessionId }) => projectionsFixture({
+      modelSelection: {
+        next: sessionId === 's1'
+          ? { provider: 'deepseek', model: 'deepseek-chat' }
+          : { provider: 'openai', model: 'gpt-5' },
+        lastUsed: null,
+      },
+      permissions: {
+        currentValue: sessionId === 's1' ? 'read-only' : 'workspace-write',
+      },
+    }),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(controlLabel(els.modelChip), 'deepseek-chat');
+  assert.equal(controlLabel(els.permissionChip), '只读');
+  assert.equal(els.permissionControl.style.display, '');
+
+  els.sessionSelect.value = 's2';
+  els.sessionSelect.dispatch('command');
+  await flush();
+
+  assert.equal(controlLabel(els.modelChip), 'gpt-5');
+  assert.equal(controlLabel(els.permissionChip), '工作区写入');
+  assert.deepEqual(callsWith(f, 'session.projections').map((call) => call.payload),
+    [{ sessionId: 's1' }, { sessionId: 's2' }]);
+});
+
+test('a not-ready bridge disables the model chip instead of issuing rpcs', async () => {
+  const f = setup({ state: 'connecting', script: controlsScript({
+    'session.projections': () => {
+      throw new Error('session.projections must not be called before ready');
+    },
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(els.modelChip.disabled, true);
+  assert.equal(controlLabel(els.modelChip), '选择模型');
+  assert.equal(callsWith(f, 'session.projections').length, 0);
+  assert.equal(callsWith(f, 'session.list').length, 0, 'init still waits for ready');
+});
+
+test('a provisional session keeps the model chip disabled and issues no projections read', async () => {
+  const items = BASE_ITEMS.map((entry) => ({ ...entry }));
+  items[0] = { ...items[0], provisional: true };
+  const f = setup({ script: controlsScript({ 'session.list': { items } }) });
+  await f.ui.render();
+  await flush();
+
+  assert.equal(f.ui.getElements().modelChip.disabled, true);
+  assert.equal(callsWith(f, 'session.projections').length, 0);
+});
+
+test('dispose() ignores a late session.selectModel settlement', async () => {
+  let resolveSelect;
+  const heldSelect = new Promise((resolve) => { resolveSelect = resolve; });
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: { provider: 'deepseek', model: 'deepseek-chat' }, lastUsed: null },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'session.selectModel': () => heldSelect,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat');
+  modelRow(f, 'gpt-5', '').dispatch('click');
+  await flush();
+  assert.equal(els.modelChip.disabled, true, 'the selection is still in flight');
+
+  f.ui.dispose();
+  resolveSelect({ selected: { provider: 'openai', model: 'gpt-5' } });
+  await flush();
+
+  assert.equal(f.container.children.length, 0, 'no late settlement resurrects DOM');
+  assert.equal(els.modelChip.getAttribute('aria-expanded'), 'true',
+    'the detached node keeps its pre-dispose state: nothing was repainted');
+  assert.equal(callsWith(f, 'session.selectModel').length, 1);
+});
+
+test('projections without permissions keeps the permission chip hidden and skips its directories', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({ modelSelection: { next: null, lastUsed: null } }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': () => {
+      throw new Error('settings.describe must not be called while the control is hidden');
+    },
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(els.permissionControl.style.display, 'none');
+  assert.equal(els.permissionChip.disabled, true);
+  els.permissionChip.dispatch('click');
+  await flush();
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0);
+  assert.equal(callsWith(f, 'settings.describe').length, 0);
+});
+
+test('projections with permissions shows the chip; the catalog marks the current preset and disables auto/custom', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  const chip = els.permissionChip;
+  assert.equal(els.permissionControl.style.display, '');
+  assert.equal(controlLabel(chip), '工作区写入');
+  assert.equal(chip.disabled, false);
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0,
+    'the permission directory is lazy too');
+  assert.equal(findByClass(chip, 'dsh-ui-chip-sub').length, 0,
+    'the default sub-label needs a catalog or describe view first');
+
+  chip.dispatch('click');
+  await flush();
+
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 1);
+  assert.deepEqual(callsWith(f, 'permissionPresets.catalog')[0].payload, {});
+  const describes = callsWith(f, 'settings.describe');
+  assert.equal(describes.length, 1, 'writability is checked when the menu opens');
+  assert.deepEqual(describes[0].payload, {}, 'settings.describe is a zero-argument call');
+
+  assert.deepEqual(
+    findByClass(els.permissionMenu, 'dsh-ui-control-row')
+      .map((node) => node.getAttribute('data-permission')),
+    ['read-only', 'workspace-write', 'danger-full-access', 'auto', 'custom'],
+    'the menu renders the full options list in catalog order');
+  assert.equal(permissionRow(f, 'workspace-write').getAttribute('dsh-selected'), 'true',
+    'the current session value is the selected row');
+  assert.equal(permissionRow(f, 'danger-full-access').getAttribute('dsh-default'), 'true',
+    'the new-session default is marked separately from the session value');
+  assert.equal(permissionRow(f, 'auto').disabled, true, 'auto is display-only');
+  assert.equal(permissionRow(f, 'custom').disabled, true, 'custom is derived state');
+  assert.equal(permissionRow(f, 'danger-full-access').disabled, false,
+    'a defaultOptions preset may be written');
+  assert.equal(oneByClass(els.permissionMenu, 'dsh-ui-control-footnote').textContent,
+    '仅修改新会话默认权限；当前会话不变');
+  assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 完全访问');
+
+  // A display-only row must stay inert even when a host force-dispatches.
+  permissionRow(f, 'auto').dispatch('click');
+  await flush();
+  assert.equal(callsWith(f, 'settings.describe').length, 1);
+  assert.equal(callsWith(f, 'settings.mutate').length, 0);
+  assert.equal(controlLabel(chip), '工作区写入');
+});
+
+test('a preset click describes then mutates with the permission namespace revision and exact ops', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+    'settings.mutate': DESCRIBE_AFTER_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.permissionChip.dispatch('click');
+  await flush();
+  permissionRow(f, 'read-only').dispatch('click');
+  await flush();
+
+  const describes = callsWith(f, 'settings.describe');
+  const mutates = callsWith(f, 'settings.mutate');
+  assert.equal(describes.length, 2, 'open-time writability check + a fresh revision for the write');
+  assert.equal(mutates.length, 1);
+  assert.ok(describes[1].index < mutates[0].index, 'describe immediately precedes mutate');
+  for (const describe of describes) {
+    assert.deepEqual(describe.payload, {}, 'settings.describe takes no arguments');
+    assert.equal(Object.keys(describe.rawPayload).length, 0);
+  }
+  assert.deepEqual(mutates[0].payload, {
+    ns: 'permission',
+    ops: [{ op: 'set', path: ['defaultPreset'], value: 'read-only' }],
+    // 99 is the `models` namespace revision in the same describe view; the
+    // permission write must carry the permission namespace's revision.
+    expectedRevision: 7,
+  });
+  assert.equal(els.permissionControl.style.display, '',
+    'the control stays visible: the current session value did not change');
+});
+
+test('a successful default save says the current session is unchanged and only the default labels move', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+    'settings.mutate': DESCRIBE_AFTER_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  const chip = els.permissionChip;
+  els.permissionChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(chip), '工作区写入');
+  assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 完全访问');
+
+  permissionRow(f, 'read-only').dispatch('click');
+  await flush();
+
+  assert.equal(controlLabel(chip), '工作区写入',
+    'the current session value is projections data and must not move');
+  assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 只读',
+    'only the new-session default label moved');
+  assert.equal(els.status.textContent, '已更新新会话默认权限；当前会话不变');
+  assert.equal(permissionRow(f, 'workspace-write').getAttribute('dsh-selected'), 'true',
+    'the menu still highlights the session value');
+  assert.equal(permissionRow(f, 'read-only').getAttribute('dsh-default'), 'true',
+    'the menu now marks the saved default');
+  assert.equal(permissionRow(f, 'danger-full-access').hasAttribute('dsh-default'), false);
+});
+
+test('a not-found settings.describe degrades the permission menu to read-only without crashing', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': () => {
+      throw rpcFailure('not-found', 'settings controller is unavailable');
+    },
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.doesNotThrow(() => els.permissionChip.dispatch('click'));
+  await flush();
+
+  assert.equal(findByClass(els.permissionMenu, 'dsh-ui-control-row').length, 5,
+    'the directory still renders; only writing is taken away');
+  for (const node of findByClass(els.permissionMenu, 'dsh-ui-control-row')) {
+    assert.equal(node.disabled, true, 'every row is read-only after describe fails');
+  }
+  assert.match(els.permissionChip.getAttribute('title'), /当前运行时不支持切换权限/,
+    'the chip tooltip states the runtime limitation');
+  assert.equal(callsWith(f, 'settings.mutate').length, 0);
+  assert.equal(controlLabel(els.permissionChip), '工作区写入');
+  assert.equal(els.permissionControl.style.display, '', 'the control still reports the session value');
+});
+
+test('writable:false makes the permission menu read-only', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': {
+      writable: false,
+      hasDocument: true,
+      namespaces: [{ ns: 'permission', revision: 3, value: { defaultPreset: 'read-only' } }],
+    },
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.permissionChip.dispatch('click');
+  await flush();
+
+  assert.equal(findByClass(els.permissionMenu, 'dsh-ui-control-row').length, 5);
+  assert.equal(findByClass(els.permissionMenu, 'dsh-ui-control-row')
+    .every((node) => node.disabled === true), true);
+  permissionRow(f, 'read-only').dispatch('click');
+  await flush();
+  assert.equal(callsWith(f, 'settings.mutate').length, 0);
+});
+
+test('a projections failure degrades both chips (permission hidden, model to the catalog default)', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => {
+      throw rpcFailure('session/not-found', 'session vanished');
+    },
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(controlLabel(els.modelChip), '选择模型');
+  assert.equal(els.permissionControl.style.display, 'none', 'no permissions data → control hidden');
+
+  els.modelChip.dispatch('click');
+  await flush();
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat',
+    'the model chip recovers through the catalog default');
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0,
+    'the hidden permission control never loads its directory');
+});
+
+test('one session.projections read drives both chips and context.share stays untouched', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: { provider: 'deepseek', model: 'deepseek-chat' }, lastUsed: null },
+      permissions: { currentValue: 'read-only' },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  assert.equal(callsWith(f, 'session.projections').length, 1,
+    'one rpc feeds the model chip and the permission chip together');
+  const els = f.ui.getElements();
+  assert.ok(controlLabel(els.modelChip).includes('deepseek-chat'));
+  assert.equal(controlLabel(els.permissionChip), '只读');
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 0, 'both directories stay lazy');
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0);
+
+  // The reader-quote → prompt path is orthogonal to the new controls.
+  f.contextCollector.selection = 'pinned passage';
+  await fireSelectionPoll(f);
+  els.input.value = 'look at this';
+  els.send.dispatch('command');
+  await flush();
+  assert.equal(callsWith(f, 'context.share').length, 0,
+    'R3/R4 did not introduce a context.share call');
+  assert.equal(callsWith(f, 'session.prompt').length, 1);
+});
+
+test('dispose() drops an in-flight projections read and clears control menus and caches', async () => {
+  let resolveProjections;
+  const held = new Promise((resolve) => { resolveProjections = resolve; });
+  const f = setup({ script: controlsScript({
+    'session.projections': () => held,
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+  }) });
+
+  const renderPromise = f.ui.render();
+  await flush();
+  assert.equal(callsWith(f, 'session.projections').length, 1, 'the read is in flight');
+
+  f.ui.dispose();
+  resolveProjections(projectionsFixture({
+    modelSelection: { next: { provider: 'deepseek', model: 'deepseek-chat' }, lastUsed: null },
+    permissions: { currentValue: 'workspace-write' },
+  }));
+  await flush();
+  await renderPromise;
+
+  assert.equal(f.container.children.length, 0, 'the late read cannot repaint');
+  assert.equal(f.ui.getElements().modelChip, null);
+  assert.equal(f.ui.getElements().permissionChip, null);
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 0);
+  assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0);
+  assert.equal(callsWith(f, 'context.share').length, 0);
+});
+
+test('the session-control CSS is token-driven, capped and scrollable', async () => {
+  const f = setup();
+  await f.ui.render();
+  const style = f.document.getElementById(f.uiModule.STYLE_ID);
+  assert.ok(style, 'the panel stylesheet is injected');
+  const css = String(style.textContent || '');
+
+  for (const assertion of [
+    [/\.dsh-ui-control-menu\s*\{[^}]*background-color:\s*var\(--surface\)/s, 'surface background'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*border:\s*1px solid var\(--line\)/s, 'line border'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*border-radius:\s*8px/s, '8px radius'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*max-height:\s*260px/s, '260px height cap'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*overflow-y:\s*auto/s, 'independent vertical scrolling'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*box-shadow:\s*var\(--shadow\)/s, 'design-token shadow'],
+    [/\.dsh-ui-control-group-title\s*\{[^}]*color:\s*var\(--muted\)/s, 'muted group titles'],
+    [/\.dsh-ui-model[^{]*\{[^}]*background-color:\s*var\(--blue-wash\)/s, 'model chip wash'],
+    [/\.dsh-ui-permission[^{]*\{[^}]*border:\s*1px solid var\(--blue-line\)/s, 'permission chip line'],
+    [/@media \(prefers-color-scheme:\s*dark\)/, 'dark-mode token swap'],
+  ]) {
+    assert.match(css, assertion[0], assertion[1]);
+  }
 });

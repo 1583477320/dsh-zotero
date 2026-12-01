@@ -419,6 +419,24 @@
       tooManyImages: '每条消息最多 4 张图片',
       imagesTooLarge: '图片总计不能超过 24MB',
       imageDecodeFailed: '图片无法读取，已跳过',
+      // -- session controls (R3 model + R4 permission) ----------------------
+      selectModel: '选择模型',
+      loadingModels: '正在加载模型…',
+      modelUnavailable: '模型目录不可用',
+      defaultReasoning: '默认',
+      loadingPermissions: '正在加载权限…',
+      permissionUnavailable: '权限目录不可用',
+      permissionReadOnly: '当前运行时不支持切换权限',
+      permissionDefaultSaved: '已更新新会话默认权限；当前会话不变',
+      permissionSwitchNote: '仅修改新会话默认权限；当前会话不变',
+      defaultPermission: '默认',
+      // Standard preset keys render with client copy, host names only for
+      // user-defined presets (dsh-browser's permissionLabel order).
+      permissionReadOnlyLabel: '只读',
+      permissionWorkspaceWriteLabel: '工作区写入',
+      permissionFullAccessLabel: '完全访问',
+      permissionAutoLabel: '自动',
+      permissionCustomLabel: '自定义',
       emptyChat: '开始新对话吧',
       emptyDescription: '在阅读器中选中文字即可自动附带引用。',
       approvalUnavailable: '请在 DSH 网页界面中处理此审批',
@@ -454,6 +472,22 @@
       tooManyImages: 'Up to 4 images per message',
       imagesTooLarge: 'Images must total 24MB or less',
       imageDecodeFailed: 'Could not read the image; skipped',
+      // -- session controls (R3 model + R4 permission) ----------------------
+      selectModel: 'Select a model',
+      loadingModels: 'Loading models…',
+      modelUnavailable: 'Model directory unavailable',
+      defaultReasoning: 'Default',
+      loadingPermissions: 'Loading permissions…',
+      permissionUnavailable: 'Permission directory unavailable',
+      permissionReadOnly: 'This runtime does not support switching permissions',
+      permissionDefaultSaved: 'New-session default updated; the current session is unchanged',
+      permissionSwitchNote: 'Only the new-session default changes; this session is unchanged',
+      defaultPermission: 'Default',
+      permissionReadOnlyLabel: 'Read only',
+      permissionWorkspaceWriteLabel: 'Workspace write',
+      permissionFullAccessLabel: 'Full access',
+      permissionAutoLabel: 'Auto',
+      permissionCustomLabel: 'Custom',
       emptyChat: 'Start a new conversation',
       emptyDescription: 'Select text in the reader to attach a quote automatically.',
       approvalUnavailable: 'Handle this approval in the DSH web interface',
@@ -1226,6 +1260,82 @@
     '.dsh-ui-image-strip-bubble .dsh-ui-image-thumb {',
     '  max-height: 140px; max-width: 220px;',
     '}',
+    // -- session controls (R3 model + R4 permission) ------------------------
+    // Each chip owns a positioning anchor so its popup can hang ABOVE the
+    // composer (the composer sits at the panel bottom) and scroll on its own.
+    // The anchors are ordinary HTML children of the XUL composer hbox, the
+    // same seam the textarea and the icon buttons already use.
+    '.dsh-ui-control-wrap {',
+    '  position: relative; display: inline-flex; align-items: flex-end;',
+    '  flex: 0 0 auto; margin-left: 5px; min-width: 0;',
+    '}',
+    '.dsh-ui-model, .dsh-ui-permission {',
+    '  -moz-appearance: none; appearance: none;',
+    '  cursor: pointer; font-family: inherit; font-size: 11px;',
+    '  box-sizing: border-box; max-width: 168px;',
+    '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
+    '  padding: 4px 8px; border-radius: 999px; flex: 0 0 auto;',
+    '  background-color: var(--blue-wash);',
+    '  border: 1px solid var(--blue-line); color: var(--blue-ink);',
+    '}',
+    '.dsh-ui-model:hover:not(:disabled), .dsh-ui-permission:hover:not(:disabled) {',
+    '  background-color: var(--blue-soft); border-color: #c7d3ff;',
+    '}',
+    '.dsh-ui-model:disabled, .dsh-ui-permission:disabled {',
+    '  opacity: 0.42; cursor: default;',
+    '}',
+    '.dsh-ui-model[aria-expanded="true"], .dsh-ui-permission[aria-expanded="true"] {',
+    '  background-color: var(--blue-soft); border-color: var(--blue);',
+    '}',
+    '.dsh-ui-chip-main { overflow: hidden; text-overflow: ellipsis; }',
+    '.dsh-ui-chip-sep, .dsh-ui-chip-sub {',
+    '  color: var(--muted); font-size: 10px; flex: 0 1 auto;',
+    '  overflow: hidden; text-overflow: ellipsis;',
+    '}',
+    // Popup: surface over canvas, hairline, 8px, capped and independently
+    // scrollable. Every colour is a token, so the dark media query above
+    // restyles it without a second rule set.
+    '.dsh-ui-control-menu {',
+    '  position: absolute; left: 0; bottom: calc(100% + 6px);',
+    '  z-index: 30; box-sizing: border-box;',
+    '  min-width: 172px; max-width: 280px;',
+    '  max-height: 260px; overflow-y: auto; overflow-x: hidden;',
+    '  background-color: var(--surface);',
+    '  border: 1px solid var(--line); border-radius: 8px;',
+    '  box-shadow: var(--shadow); padding: 4px;',
+    '}',
+    '.dsh-ui-control-group-title {',
+    '  color: var(--muted); font-size: 10px; font-weight: 600;',
+    '  padding: 6px 7px 3px 7px; white-space: nowrap;',
+    '  overflow: hidden; text-overflow: ellipsis;',
+    '}',
+    '.dsh-ui-control-row {',
+    '  -moz-appearance: none; appearance: none;',
+    '  display: block; width: 100%; box-sizing: border-box; text-align: left;',
+    '  background: transparent; border: 0; border-radius: 6px;',
+    '  color: var(--ink); font-family: inherit; font-size: 11.5px;',
+    '  padding: 5px 7px; cursor: pointer;',
+    '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;',
+    '}',
+    '.dsh-ui-control-row:hover:not(:disabled) { background-color: var(--blue-wash); }',
+    '.dsh-ui-control-row[dsh-selected="true"] {',
+    '  background-color: var(--blue-soft); color: var(--blue-ink); font-weight: 600;',
+    '}',
+    '.dsh-ui-control-row:disabled { color: var(--faint); cursor: default; }',
+    '.dsh-ui-control-row[dsh-default="true"]::after {',
+    '  content: " · " attr(data-default-label);',
+    '  color: var(--muted); font-size: 10px; font-weight: 400;',
+    '}',
+    // Reasoning levels nest visually under their model row.
+    '.dsh-ui-control-effort {',
+    '  padding-left: 19px; padding-top: 3px; padding-bottom: 3px;',
+    '  font-size: 11px;',
+    '}',
+    '.dsh-ui-control-footnote {',
+    '  color: var(--muted); font-size: 10px; line-height: 1.45;',
+    '  padding: 6px 7px 4px 7px; margin-top: 3px;',
+    '  border-top: 1px solid var(--line); white-space: normal;',
+    '}',
   ].join('\n');
 
   /**
@@ -1604,6 +1714,45 @@
     var selectionPollTimer = null;
     var selectionPolling = false;
 
+    // -- R3/R4 session controls (model + permission chips) ------------------
+    /**
+     * Monotonic token for {@link refreshSessionControls}: every response
+     * applies only when its token is still the newest AND still names the
+     * active session, so a slow read for the previous session (or one that
+     * outlives dispose()) can never repaint the composer.
+     */
+    var controlsSeq = 0;
+    /** Session whose last projections refresh SUCCEEDED (retry gate on ready). */
+    var controlsLoadedFor = null;
+    /** Session-local selection from `modelSelection`, or null. */
+    var currentModel = null;
+    /** `session.modelCatalog` response, cached after the first menu open. */
+    var modelCatalog = null;
+    var modelCatalogPromise = null;
+    /** A catalog read was attempted and failed (chip says 模型目录不可用). */
+    var modelCatalogFailed = false;
+    var modelCatalogError = '';
+    var modelMenuOpen = false;
+    /** A `session.selectModel` write is in flight (chip disabled). */
+    var modelSelecting = false;
+    /** Guards a late selectModel settlement after a session switch/dispose. */
+    var modelSelectSeq = 0;
+    /** `permissions.currentValue` is projections data for the ACTIVE session. */
+    var permissionVisible = false;
+    var permissionCurrentValue = '';
+    /** `permissionPresets.catalog` response, cached after the first menu open. */
+    var permissionCatalog = null;
+    var permissionCatalogPromise = null;
+    /** Last successful `settings.describe` view (revision + defaultPreset). */
+    var permissionSettings = null;
+    var permissionSettingsPromise = null;
+    /** No settings service, no permission namespace, or a read-only document. */
+    var permissionReadOnly = false;
+    var permissionReadOnlyReason = '';
+    var permissionMenuOpen = false;
+    /** A defaultPreset write is in flight (rows/chip disabled). */
+    var permissionSaving = false;
+
     /** a turn is in flight (send button reads 停止) */
     var running = false;
     /** live assistant attempt: index into `messages` */
@@ -1643,6 +1792,13 @@
     /** composer's icon-only 添加图片 button */
     var imageButtonEl = null;
     var sendEl = null;
+    // R3/R4: chip + popup share one positioning anchor each.
+    var modelControlEl = null;
+    var modelChipEl = null;
+    var modelMenuEl = null;
+    var permissionControlEl = null;
+    var permissionChipEl = null;
+    var permissionMenuEl = null;
 
     // -- logging helpers -----------------------------------------------------
 
@@ -1723,7 +1879,8 @@
 
     /** Track a chrome listener so dispose()/re-render can remove it. */
     function listen(element, type, handler) {
-      if (!element || typeof handler !== 'function') return;
+      if (!element || typeof handler !== 'function'
+          || typeof element.addEventListener !== 'function') return;
       element.addEventListener(type, handler);
       chromeListeners.push({ element: element, type: type, handler: handler });
     }
@@ -2368,6 +2525,9 @@
           blank: entry.blank === true,
           origin: entry.origin,
           cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
+          // A deferred/provisional session cannot answer control rpcs yet;
+          // the chips disable instead of hanging on the settlement timeout.
+          provisional: entry.provisional === true,
           projections: entry.projections,
         });
       }
@@ -2505,6 +2665,10 @@
           // best effort
         }
       }
+      // The chips' enabled state follows the same readiness rule as the
+      // composer (a pre-ready rpc would hang until the settlement timeout).
+      renderModelChip();
+      renderPermissionChip();
     }
 
     /** Show or hide the empty-transcript hint. */
@@ -2971,9 +3135,15 @@
       approvals = [];
       updateHeading();
       renderAllMessages();
-      updateComposerState();
 
-      await loadHistory(sessionId);
+      // Refresh the composer controls for the NEW session. Its synchronous
+      // prefix resets both chips before updateComposerState runs, so the
+      // previous session's model/permission values are never painted.
+      // ONE projections read then feeds the model chip and the permission
+      // chip together.
+      var controlsPromise = refreshSessionControls();
+      updateComposerState();
+      await Promise.all([loadHistory(sessionId), controlsPromise]);
     }
 
     /**
@@ -3856,7 +4026,941 @@
       // only place that can fire it after the socket comes up. Once
       // sessionsLoaded is true, initialize() is a no-op, so ordinary
       // disconnect/reconnect cycles do not re-list.
-      if (value === 'ready') void initialize();
+      if (value === 'ready') {
+        void initialize();
+        // A reconnect while a session is already visible re-reads the
+        // controls ONLY when the previous attempt never succeeded (e.g. the
+        // socket dropped mid-read). A healthy session is not re-fetched on
+        // every ready edge.
+        if (!initInFlight && sessionsLoaded && currentSessionId !== null
+            && controlsLoadedFor !== currentSessionId) {
+          void refreshSessionControls();
+        }
+      } else {
+        closeModelMenu();
+        closePermissionMenu();
+      }
+    }
+
+    // -- session controls (R3 model + R4 permission) ------------------------
+
+    /** `${code}: ${message}` for one rpc rejection; bare message when codeless. */
+    function rpcErrorText(error) {
+      var code = '';
+      try {
+        if (error && typeof error.code === 'string') code = error.code;
+      } catch (_error) {
+        code = '';
+      }
+      var message = messageOf(error);
+      return code === '' ? message : code + ': ' + message;
+    }
+
+    /** Non-empty string, or null. */
+    function nonEmptyString(value) {
+      return typeof value === 'string' && value !== '' ? value : null;
+    }
+
+    /**
+     * Detach one selection object, omitting absent fields ENTIRELY so a
+     * payload never carries `reasoningEffort: undefined` (the Host's
+     * `assertExactArguments` validates by key name).
+     * @returns {{provider:string, model:string, reasoningEffort?:string}|null}
+     */
+    function normalizeModelSelection(value) {
+      if (!value || typeof value !== 'object') return null;
+      var provider = nonEmptyString(value.provider);
+      var model = nonEmptyString(value.model);
+      if (provider === null || model === null) return null;
+      var selection = { provider: provider, model: model };
+      var effort = nonEmptyString(value.reasoningEffort);
+      if (effort !== null) selection.reasoningEffort = effort;
+      return selection;
+    }
+
+    /**
+     * The `values` map of a `session.projections` response. The Host answers
+     * `{kind:'sequenced', asOfSeq, values}` for a live session (and
+     * `{kind:'migration-required', values}` for a stored one), or `null`
+     * when the session is gone. A bare map is accepted defensively.
+     */
+    function projectionValuesOf(result) {
+      if (!result || typeof result !== 'object') return null;
+      if (result.values && typeof result.values === 'object'
+          && !Array.isArray(result.values)) return result.values;
+      if (result.modelSelection !== undefined || result.permissions !== undefined) return result;
+      return null;
+    }
+
+    /** `{group, model}` for one provider route in the cached catalog. */
+    function modelOptionOf(provider, modelId) {
+      if (!modelCatalog || !Array.isArray(modelCatalog.groups)) return null;
+      for (var i = 0; i < modelCatalog.groups.length; i++) {
+        var group = modelCatalog.groups[i];
+        if (!group || group.id !== provider || !Array.isArray(group.models)) continue;
+        for (var j = 0; j < group.models.length; j++) {
+          if (group.models[j] && group.models[j].id === modelId) {
+            return { group: group, model: group.models[j] };
+          }
+        }
+      }
+      return null;
+    }
+
+    /**
+     * The effort a selection would actually run with: an explicit
+     * `reasoningEffort`, else the model's `defaultEffort`, else `''`
+     * (the adapter's own default).
+     */
+    function effectiveEffortOf(selection, model) {
+      if (selection && nonEmptyString(selection.reasoningEffort) !== null) {
+        return selection.reasoningEffort;
+      }
+      if (model && model.reasoning && nonEmptyString(model.reasoning.defaultEffort) !== null) {
+        return model.reasoning.defaultEffort;
+      }
+      return '';
+    }
+
+    /** Display name for one effort id on one model (raw id when unknown). */
+    function effortLabelOf(model, effortId) {
+      if (effortId === '') return '';
+      if (model && model.reasoning && Array.isArray(model.reasoning.efforts)) {
+        for (var i = 0; i < model.reasoning.efforts.length; i++) {
+          var effort = model.reasoning.efforts[i];
+          if (effort && effort.id === effortId) {
+            return nonEmptyString(effort.name) !== null ? effort.name : effortId;
+          }
+        }
+      }
+      return effortId;
+    }
+
+    /**
+     * The selection the chip and menu currently mean: the session's
+     * projections choice, else the deployment default once the catalog is
+     * known, else null (chip says 「选择模型」).
+     */
+    function effectiveModelSelection() {
+      if (currentModel !== null) return currentModel;
+      if (modelCatalog) {
+        var fallback = normalizeModelSelection(modelCatalog.default);
+        if (fallback !== null) return fallback;
+      }
+      return null;
+    }
+
+    /** Host-advertised name for one preset, or null when unknown. */
+    function permissionOptionNameOf(value) {
+      if (!permissionCatalog || !Array.isArray(permissionCatalog.options)) return null;
+      for (var i = 0; i < permissionCatalog.options.length; i++) {
+        var option = permissionCatalog.options[i];
+        if (option && option.value === value) return nonEmptyString(option.name);
+      }
+      return null;
+    }
+
+    /**
+     * Presentation label: localized copy for the standard preset keys, the
+     * Host's name for user-defined presets, the raw key as the last resort.
+     * (dsh-browser's `permissionLabel` order.)
+     */
+    function permissionLabelOf(value, hostName) {
+      var builtIn = null;
+      switch (value) {
+        case 'read-only': builtIn = stringFrom('permissionReadOnlyLabel', value); break;
+        case 'workspace-write': builtIn = stringFrom('permissionWorkspaceWriteLabel', value); break;
+        case 'danger-full-access': builtIn = stringFrom('permissionFullAccessLabel', value); break;
+        case 'auto': builtIn = stringFrom('permissionAutoLabel', value); break;
+        case 'custom': builtIn = stringFrom('permissionCustomLabel', value); break;
+        default: builtIn = null;
+      }
+      if (builtIn !== null && builtIn !== '') return builtIn;
+      if (typeof hostName === 'string' && hostName !== '') return hostName;
+      return value;
+    }
+
+    /** Chip/menu label for one preset, consulting the catalog for custom names. */
+    function permissionChipLabelOf(value) {
+      return permissionLabelOf(value, permissionOptionNameOf(value));
+    }
+
+    /**
+     * The preset newly created sessions start from. Comes from the
+     * `permission` settings namespace when describe has answered, else from
+     * the catalog's `defaultPreset`, else '' (no sub-label yet).
+     */
+    function currentDefaultPreset() {
+      if (permissionSettings && permissionSettings.permission
+          && permissionSettings.permission.value) {
+        var fromSettings = nonEmptyString(permissionSettings.permission.value.defaultPreset);
+        if (fromSettings !== null) return fromSettings;
+      }
+      if (permissionCatalog) {
+        var fromCatalog = nonEmptyString(permissionCatalog.defaultPreset);
+        if (fromCatalog !== null) return fromCatalog;
+      }
+      return '';
+    }
+
+    /**
+     * Parse `settings.describe`. It is a ZERO-argument call that returns
+     * every namespace at once; the write needs the entry with
+     * `ns === 'permission'` (its `revision` and `value.defaultPreset`).
+     * @returns {{writable:boolean, permission:{value:object, revision:number}|null}|null}
+     */
+    function parseDescribeView(result) {
+      if (!result || typeof result !== 'object' || !Array.isArray(result.namespaces)) return null;
+      var entry = null;
+      for (var i = 0; i < result.namespaces.length; i++) {
+        if (result.namespaces[i] && result.namespaces[i].ns === 'permission') {
+          entry = result.namespaces[i];
+          break;
+        }
+      }
+      var permission = null;
+      if (entry && typeof entry.revision === 'number'
+          && entry.value && typeof entry.value === 'object') {
+        permission = { value: entry.value, revision: entry.revision };
+      }
+      return {
+        writable: result.writable === true,
+        hasDocument: result.hasDocument === true,
+        permission: permission,
+      };
+    }
+
+    /** Whether a preset is advertised among the default-writable options. */
+    function isDefaultWritablePreset(value, defaultOptions) {
+      for (var i = 0; i < defaultOptions.length; i++) {
+        if (defaultOptions[i] && defaultOptions[i].value === value) return true;
+      }
+      return false;
+    }
+
+    /**
+     * Whether the composer controls may issue rpcs for the active session:
+     * bridge up, a real (non-provisional) session selected and present in
+     * the catalog. Callers DISABLE the chips on false rather than sending an
+     * rpc that would hang until the settlement timeout.
+     */
+    function sessionControlsReady() {
+      if (disposed || currentSessionId === null || bridgeState !== 'ready') return false;
+      var entry = findSession(currentSessionId);
+      if (entry === null || entry.provisional === true) return false;
+      return true;
+    }
+
+    /** Mark the permission write path unavailable (menu → read-only). */
+    function markPermissionReadOnly() {
+      permissionReadOnly = true;
+      permissionReadOnlyReason = stringFrom('permissionReadOnly',
+        'This runtime does not support switching permissions');
+    }
+
+    /**
+     * Paint one chip. The `label` attribute serves XUL-style readers (and
+     * the tests' controlLabel); the spans paint the real control, with an
+     * optional muted sub-label; `title` is the tooltip.
+     */
+    function setChipContent(chip, main, sub, title) {
+      if (!chip) return;
+      var label = typeof main === 'string' ? main : String(main == null ? '' : main);
+      var detail = typeof sub === 'string' && sub !== '' ? sub : '';
+      var tip = typeof title === 'string' && title !== ''
+        ? title : (detail === '' ? label : label + ' · ' + detail);
+      try {
+        chip.setAttribute('label', label);
+        chip.label = label;
+        chip.setAttribute('aria-label', detail === '' ? label : label + ' · ' + detail);
+        chip.setAttribute('title', tip);
+      } catch (_error) {
+        // the spans below are enough
+      }
+      try {
+        chip.textContent = '';
+        var mainSpan = htmlNode('span', 'dsh-ui-chip-main');
+        mainSpan.textContent = label;
+        chip.appendChild(mainSpan);
+        if (detail !== '') {
+          var sep = htmlNode('span', 'dsh-ui-chip-sep');
+          sep.textContent = '·';
+          chip.appendChild(sep);
+          var subSpan = htmlNode('span', 'dsh-ui-chip-sub');
+          subSpan.textContent = detail;
+          chip.appendChild(subSpan);
+        }
+      } catch (_error) {
+        // a detached chip needs no repaint
+      }
+    }
+
+    /**
+     * Repaint the model chip: `模型名 · 推理档位`, the raw ids before the
+     * lazy catalog lands, and 「选择模型」 (or 「模型目录不可用」 after a
+     * failed load) when there is no selection at all.
+     */
+    function renderModelChip() {
+      if (!modelChipEl) return;
+      try {
+        modelChipEl.disabled = !(sessionControlsReady() && !modelSelecting);
+      } catch (_error) {
+        // best effort
+      }
+      var chosen = effectiveModelSelection();
+      if (chosen !== null) {
+        var option = modelOptionOf(chosen.provider, chosen.model);
+        var model = option !== null ? option.model : null;
+        var name = model !== null && nonEmptyString(model.name) !== null
+          ? model.name : chosen.model;
+        var effortId = effectiveEffortOf(chosen, model);
+        // With no catalog there is no reasoning metadata: echo the explicit
+        // effort id rather than inventing a display name.
+        var effortLabel = model !== null
+          ? effortLabelOf(model, effortId)
+          : (nonEmptyString(chosen.reasoningEffort) || '');
+        var text = effortLabel === '' ? name : name + ' · ' + effortLabel;
+        setChipContent(modelChipEl, text, '', text);
+        return;
+      }
+      var text = modelCatalogFailed
+        ? stringFrom('modelUnavailable', 'Model directory unavailable')
+        : stringFrom('selectModel', 'Select a model');
+      setChipContent(modelChipEl, text, '', text);
+    }
+
+    /**
+     * Repaint (or hide) the permission chip. The chip's MAIN label is the
+     * active session's value from projections and must never move when the
+     * default is written; only the muted 「默认: …」 sub-label changes.
+     */
+    function renderPermissionChip() {
+      if (!permissionChipEl || !permissionControlEl) return;
+      var show = permissionVisible && permissionCurrentValue !== '';
+      if (!show) {
+        try {
+          permissionControlEl.setAttribute('collapsed', 'true');
+          permissionControlEl.style.display = 'none';
+          permissionChipEl.disabled = true;
+        } catch (_error) {
+          // best effort
+        }
+        return;
+      }
+      try {
+        permissionControlEl.removeAttribute('collapsed');
+        permissionControlEl.style.display = '';
+        permissionChipEl.disabled = !sessionControlsReady() || permissionSaving;
+      } catch (_error) {
+        // best effort
+      }
+      var main = permissionChipLabelOf(permissionCurrentValue);
+      var defaultPreset = currentDefaultPreset();
+      var sub = defaultPreset === '' ? ''
+        : stringFrom('defaultPermission', 'Default') + ': '
+          + permissionChipLabelOf(defaultPreset);
+      var title = main + (sub === '' ? '' : ' · ' + sub);
+      if (permissionReadOnly && permissionReadOnlyReason !== '') {
+        title = title + ' · ' + permissionReadOnlyReason;
+      }
+      setChipContent(permissionChipEl, main, sub, title);
+    }
+
+    /** Whether `other` is `node` or one of its descendants; never throws. */
+    function containsNode(node, other) {
+      if (!node || !other) return false;
+      try {
+        if (typeof node.contains === 'function') return node.contains(other) === true;
+      } catch (_error) {
+        // ancestor walk below
+      }
+      var cursor = other;
+      while (cursor) {
+        if (cursor === node) return true;
+        cursor = cursor.parentNode;
+      }
+      return false;
+    }
+
+    /** Hide + empty the model popup; the chip's aria-expanded follows. */
+    function closeModelMenu() {
+      modelMenuOpen = false;
+      if (modelMenuEl) {
+        try {
+          modelMenuEl.setAttribute('collapsed', 'true');
+          modelMenuEl.style.display = 'none';
+          modelMenuEl.replaceChildren();
+        } catch (_error) {
+          // a detached popup needs no clearing
+        }
+      }
+      if (modelChipEl) {
+        try { modelChipEl.setAttribute('aria-expanded', 'false'); } catch (_error) {}
+      }
+    }
+
+    /** Hide + empty the permission popup. */
+    function closePermissionMenu() {
+      permissionMenuOpen = false;
+      if (permissionMenuEl) {
+        try {
+          permissionMenuEl.setAttribute('collapsed', 'true');
+          permissionMenuEl.style.display = 'none';
+          permissionMenuEl.replaceChildren();
+        } catch (_error) {
+          // a detached popup needs no clearing
+        }
+      }
+      if (permissionChipEl) {
+        try { permissionChipEl.setAttribute('aria-expanded', 'false'); } catch (_error) {}
+      }
+    }
+
+    /** Replace a popup's contents with one disabled message row. */
+    function showMenuMessage(menu, text, tooltip) {
+      if (!menu) return;
+      try {
+        menu.replaceChildren();
+        menu.removeAttribute('collapsed');
+        menu.style.display = '';
+        var row = htmlNode('button', 'dsh-ui-control-row');
+        try { row.setAttribute('type', 'button'); } catch (_error) {}
+        row.disabled = true;
+        row.textContent = text;
+        if (typeof tooltip === 'string' && tooltip !== '') {
+          row.setAttribute('title', tooltip);
+          row.setAttribute('tooltiptext', tooltip);
+        }
+        menu.appendChild(row);
+      } catch (_error) {
+        // a detached popup needs no message
+      }
+    }
+
+    /** Load `session.modelCatalog` once; concurrent opens share the read. */
+    async function loadModelCatalog() {
+      if (disposed) return null;
+      if (modelCatalog !== null) return modelCatalog;
+      if (modelCatalogPromise !== null) return modelCatalogPromise;
+      var operation = rpc('session.modelCatalog', {}).then(function (result) {
+        if (disposed) return null;
+        modelCatalog = result && typeof result === 'object' ? result : null;
+        modelCatalogFailed = modelCatalog === null;
+        modelCatalogError = '';
+        return modelCatalog;
+      }).catch(function (error) {
+        if (disposed) return null;
+        modelCatalogError = rpcErrorText(error);
+        panelLog('dsh-zotero panel: session.modelCatalog failed: ' + modelCatalogError);
+        modelCatalog = null;
+        modelCatalogFailed = true;
+        return null;
+      }).then(function (value) {
+        if (modelCatalogPromise === operation) modelCatalogPromise = null;
+        return value;
+      });
+      modelCatalogPromise = operation;
+      return operation;
+    }
+
+    /** Load `permissionPresets.catalog` once; concurrent opens share the read. */
+    async function loadPermissionCatalog() {
+      if (disposed) return null;
+      if (permissionCatalog !== null) return permissionCatalog;
+      if (permissionCatalogPromise !== null) return permissionCatalogPromise;
+      var operation = rpc('permissionPresets.catalog', {}).then(function (result) {
+        if (disposed) return null;
+        permissionCatalog = result && typeof result === 'object' ? result : null;
+        return permissionCatalog;
+      }).catch(function (error) {
+        if (disposed) return null;
+        panelLog('dsh-zotero panel: permissionPresets.catalog failed: ' + rpcErrorText(error));
+        permissionCatalog = null;
+        return null;
+      }).then(function (value) {
+        if (permissionCatalogPromise === operation) permissionCatalogPromise = null;
+        return value;
+      });
+      permissionCatalogPromise = operation;
+      return operation;
+    }
+
+    /**
+     * Read `settings.describe` (ZERO arguments). `force` bypasses the cache
+     * so a write carries the CURRENT revision instead of a stale one.
+     * Unreachable describes degrade the menu to read-only and never reject.
+     * @returns {Promise<{writable:boolean, permission:object|null}|null>}
+     */
+    async function loadPermissionSettings(force) {
+      if (disposed) return null;
+      if (!force && permissionSettings !== null) return permissionSettings;
+      if (!force && permissionSettingsPromise !== null) return permissionSettingsPromise;
+      var operation = rpc('settings.describe', {}).then(function (result) {
+        if (disposed) return null;
+        var view = parseDescribeView(result);
+        if (view === null || view.permission === null) {
+          permissionSettings = null;
+          markPermissionReadOnly();
+          return null;
+        }
+        permissionSettings = view;
+        permissionReadOnly = view.writable !== true;
+        permissionReadOnlyReason = permissionReadOnly
+          ? stringFrom('permissionReadOnly',
+              'This runtime does not support switching permissions') : '';
+        return view;
+      }).catch(function (error) {
+        if (disposed) return null;
+        panelLog('dsh-zotero panel: settings.describe failed: ' + rpcErrorText(error));
+        permissionSettings = null;
+        markPermissionReadOnly();
+        return null;
+      }).then(function (value) {
+        if (permissionSettingsPromise === operation) permissionSettingsPromise = null;
+        return value;
+      });
+      if (!force) permissionSettingsPromise = operation;
+      return operation;
+    }
+
+    /**
+     * ONE `session.projections` read for the active session drives BOTH
+     * composer chips. Called after `selectSession` commits the new id (and
+     * retried on a ready transition while the last attempt never succeeded).
+     *
+     * Concurrency: `controlsSeq` is bumped per call; a response applies only
+     * while it is still the newest token AND still names the active session.
+     * The synchronous prefix resets both chips first, so a session switch
+     * never paints the previous session's values.
+     */
+    async function refreshSessionControls() {
+      if (disposed) return;
+      var sessionId = currentSessionId;
+      var seq = ++controlsSeq;
+      currentModel = null;
+      permissionVisible = false;
+      permissionCurrentValue = '';
+      closeModelMenu();
+      closePermissionMenu();
+      renderModelChip();
+      renderPermissionChip();
+      if (!sessionControlsReady()) {
+        controlsLoadedFor = null;
+        return;
+      }
+      var result;
+      try {
+        result = await rpc('session.projections', { sessionId: sessionId });
+      } catch (error) {
+        if (disposed || seq !== controlsSeq || currentSessionId !== sessionId) return;
+        panelLog('dsh-zotero panel: session.projections failed: ' + rpcErrorText(error));
+        controlsLoadedFor = null;
+        // Model degrades to the catalog default (renderModelChip decides);
+        // the permission control stays hidden: there is no session value.
+        renderModelChip();
+        renderPermissionChip();
+        return;
+      }
+      if (disposed || seq !== controlsSeq || currentSessionId !== sessionId) return;
+      controlsLoadedFor = sessionId;
+      applyProjectionsToControls(result);
+    }
+
+    /** Fold one projections response into both chips; no rpc here. */
+    function applyProjectionsToControls(result) {
+      if (disposed) return;
+      var values = projectionValuesOf(result);
+      currentModel = null;
+      permissionVisible = false;
+      permissionCurrentValue = '';
+      if (values !== null) {
+        if (values.modelSelection && typeof values.modelSelection === 'object') {
+          // `next` is the pending choice; `lastUsed` the durable fallback.
+          currentModel = normalizeModelSelection(values.modelSelection.next)
+            || normalizeModelSelection(values.modelSelection.lastUsed);
+        }
+        var permissions = values.permissions;
+        if (permissions && typeof permissions === 'object'
+            && typeof permissions.currentValue === 'string'
+            && permissions.currentValue !== '') {
+          // The key's presence IS the "permission service exists" signal;
+          // without it the whole control hides (official semantics).
+          permissionVisible = true;
+          permissionCurrentValue = permissions.currentValue;
+        }
+      }
+      renderModelChip();
+      renderPermissionChip();
+    }
+
+    /** One button row in a control menu. Rows are ephemeral by design. */
+    function buildControlRow(spec) {
+      var options = spec || {};
+      var row = htmlNode('button', options.className || 'dsh-ui-control-row');
+      try { row.setAttribute('type', 'button'); } catch (_error) {}
+      row.setAttribute('role', 'option');
+      if (typeof options.provider === 'string') {
+        row.setAttribute('data-provider-id', options.provider);
+      }
+      if (typeof options.modelId === 'string') row.setAttribute('data-model-id', options.modelId);
+      if (options.modelId !== undefined) {
+        row.setAttribute('data-effort', options.effort === undefined ? '' : String(options.effort));
+      }
+      if (typeof options.permission === 'string') row.setAttribute('data-permission', options.permission);
+      if (options.selected === true) {
+        row.setAttribute('aria-selected', 'true');
+        row.setAttribute('dsh-selected', 'true');
+      } else {
+        row.setAttribute('aria-selected', 'false');
+      }
+      if (options.defaultMarker === true) {
+        row.setAttribute('dsh-default', 'true');
+        row.setAttribute('data-default-label',
+          typeof options.defaultLabel === 'string' ? options.defaultLabel : '');
+      }
+      if (options.disabled === true) {
+        row.disabled = true;
+        row.setAttribute('aria-disabled', 'true');
+      }
+      if (typeof options.description === 'string' && options.description !== '') {
+        row.setAttribute('title', options.description);
+      }
+      row.textContent = typeof options.label === 'string' ? options.label : '';
+      if (typeof options.onClick === 'function') {
+        // Menu rows are rebuilt on every open and die with their (detached)
+        // popup, so their listeners deliberately stay OUT of
+        // chromeListeners. The handler still fences on `disposed`.
+        row.addEventListener('click', function (event) {
+          if (row.disabled) return;
+          if (event && typeof event.preventDefault === 'function') event.preventDefault();
+          options.onClick(event);
+        });
+      }
+      return row;
+    }
+
+    /** Nested reasoning rows under one model row (absent effort = default). */
+    function appendEffortRows(provider, model, current) {
+      var reasoning = model.reasoning;
+      if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return;
+      var onCurrentRoute = current !== null && current.provider === provider
+        && current.model === model.id;
+      var effective = onCurrentRoute ? effectiveEffortOf(current, model) : '';
+      var defaultEffort = nonEmptyString(reasoning.defaultEffort) || '';
+      var defaultCopy = stringFrom('defaultReasoning', 'Default');
+      // No advertised defaultEffort → the empty-effort row IS the default.
+      if (defaultEffort === '') {
+        modelMenuEl.appendChild(buildControlRow({
+          className: 'dsh-ui-control-row dsh-ui-control-effort',
+          label: defaultCopy,
+          provider: provider,
+          modelId: model.id,
+          effort: '',
+          selected: onCurrentRoute && effective === '',
+          defaultMarker: true,
+          defaultLabel: defaultCopy,
+          onClick: function () { void chooseModelEffort(provider, model.id, ''); },
+        }));
+      }
+      for (var i = 0; i < reasoning.efforts.length; i++) {
+        var effort = reasoning.efforts[i];
+        if (!effort || nonEmptyString(effort.id) === null) continue;
+        var label = nonEmptyString(effort.name) !== null ? effort.name : effort.id;
+        var isDefault = effort.id === defaultEffort;
+        modelMenuEl.appendChild(buildControlRow({
+          className: 'dsh-ui-control-row dsh-ui-control-effort',
+          label: label,
+          provider: provider,
+          modelId: model.id,
+          effort: effort.id,
+          selected: onCurrentRoute && effective === effort.id,
+          defaultMarker: isDefault,
+          defaultLabel: isDefault ? defaultCopy : '',
+          onClick: (function (effortId) {
+            return function () { void chooseModelEffort(provider, model.id, effortId); };
+          })(effort.id),
+        }));
+      }
+    }
+
+    /** Paint group titles, model rows and their nested effort rows. */
+    function renderModelMenu(catalog) {
+      if (!modelMenuEl) return;
+      try {
+        modelMenuEl.replaceChildren();
+        modelMenuEl.removeAttribute('collapsed');
+        modelMenuEl.style.display = '';
+      } catch (_error) {
+        return;
+      }
+      var groups = catalog && Array.isArray(catalog.groups) ? catalog.groups : [];
+      if (groups.length === 0) {
+        showMenuMessage(modelMenuEl,
+          modelCatalogError !== '' ? modelCatalogError
+            : stringFrom('modelUnavailable', 'Model directory unavailable'), '');
+        return;
+      }
+      var manyGroups = groups.length > 1;
+      var current = effectiveModelSelection();
+      for (var g = 0; g < groups.length; g++) {
+        var group = groups[g];
+        if (!group || !Array.isArray(group.models)) continue;
+        if (manyGroups) {
+          var title = htmlNode('div', 'dsh-ui-control-group-title');
+          title.textContent = nonEmptyString(group.name) !== null ? group.name : String(group.id);
+          modelMenuEl.appendChild(title);
+        }
+        for (var m = 0; m < group.models.length; m++) {
+          var model = group.models[m];
+          if (!model || nonEmptyString(model.id) === null) continue;
+          var selected = current !== null && current.provider === group.id
+            && current.model === model.id;
+          // Capture the route per iteration: `group`/`model` are `var`s in
+          // the enclosing loops and would otherwise all resolve to the last
+          // entry by the time a click arrives.
+          (function (providerId, modelId) {
+            modelMenuEl.appendChild(buildControlRow({
+              className: 'dsh-ui-control-row dsh-ui-control-model',
+              label: nonEmptyString(model.name) !== null ? model.name : modelId,
+              provider: providerId,
+              modelId: modelId,
+              selected: selected,
+              onClick: function () { void chooseModelRoute(providerId, modelId); },
+            }));
+          })(group.id, model.id);
+          appendEffortRows(group.id, model, current);
+        }
+      }
+    }
+
+    /** Model-row click: a new route selects with adapter-default effort. */
+    async function chooseModelRoute(provider, modelId) {
+      if (disposed || !sessionControlsReady()) return;
+      var current = effectiveModelSelection();
+      if (current !== null && current.provider === provider && current.model === modelId) {
+        closeModelMenu();
+        return;
+      }
+      await selectModelWith(provider, modelId, undefined);
+    }
+
+    /** Effort-row click: `''` asks for the adapter default (key omitted). */
+    async function chooseModelEffort(provider, modelId, effort) {
+      if (disposed || !sessionControlsReady()) return;
+      var current = effectiveModelSelection();
+      if (current !== null && current.provider === provider && current.model === modelId) {
+        var option = modelOptionOf(provider, modelId);
+        var model = option !== null ? option.model : null;
+        if (effectiveEffortOf(current, model) === (effort || '')) {
+          closeModelMenu();
+          return;
+        }
+      }
+      await selectModelWith(provider, modelId, effort || undefined);
+    }
+
+    /**
+     * `session.selectModel` with optimistic disable and rollback.
+     *
+     * Success updates the chip and rewrites the cached catalog `default` to
+     * the new selection, then closes the menu. Failure restores the previous
+     * selection and reports `${code}: ${message}` on the status line while
+     * leaving the menu open for a retry.
+     */
+    async function selectModelWith(provider, modelId, reasoningEffort) {
+      if (disposed || modelSelecting || !sessionControlsReady()) return;
+      var sessionId = currentSessionId;
+      var seq = ++modelSelectSeq;
+      var previous = currentModel;
+      // Build the payload field-by-field: an absent effort is ABSENT, never
+      // an own key carrying `undefined`.
+      var payload = { sessionId: sessionId, provider: provider, model: modelId };
+      if (nonEmptyString(reasoningEffort) !== null) {
+        payload.reasoningEffort = reasoningEffort;
+      }
+      modelSelecting = true;
+      renderModelChip();
+      try {
+        var result = await rpc('session.selectModel', payload);
+        if (disposed || seq !== modelSelectSeq || currentSessionId !== sessionId) return;
+        var selected = normalizeModelSelection(result && result.selected)
+          || normalizeModelSelection(payload);
+        currentModel = selected;
+        if (modelCatalog !== null) modelCatalog.default = selected;
+        closeModelMenu();
+        renderModelChip();
+      } catch (error) {
+        if (disposed || seq !== modelSelectSeq || currentSessionId !== sessionId) return;
+        currentModel = previous;
+        renderModelChip();
+        setStatus(rpcErrorText(error));
+        panelLog('dsh-zotero panel: session.selectModel failed: ' + rpcErrorText(error));
+      } finally {
+        if (!disposed && seq === modelSelectSeq) {
+          modelSelecting = false;
+          renderModelChip();
+        }
+      }
+    }
+
+    /** First model-chip click: lazy catalog load, then the grouped menu. */
+    async function openModelMenu() {
+      if (disposed || modelMenuOpen) return;
+      if (!sessionControlsReady() || modelSelecting) return;
+      closePermissionMenu();
+      modelMenuOpen = true;
+      if (modelChipEl) {
+        try { modelChipEl.setAttribute('aria-expanded', 'true'); } catch (_error) {}
+      }
+      showMenuMessage(modelMenuEl, stringFrom('loadingModels', 'Loading models…'), '');
+      var catalog = await loadModelCatalog();
+      if (disposed || !modelMenuOpen) return;
+      if (catalog === null) {
+        showMenuMessage(modelMenuEl,
+          stringFrom('modelUnavailable', 'Model directory unavailable'), modelCatalogError);
+        renderModelChip();
+        return;
+      }
+      renderModelMenu(catalog);
+      // The catalog may supply the fallback default; repaint the chip now
+      // that names can be resolved.
+      renderModelChip();
+    }
+
+    /** First permission-chip click: lazy catalog + writability, then rows. */
+    async function openPermissionMenu() {
+      if (disposed || permissionMenuOpen) return;
+      if (!permissionVisible || !sessionControlsReady()) return;
+      closeModelMenu();
+      permissionMenuOpen = true;
+      if (permissionChipEl) {
+        try { permissionChipEl.setAttribute('aria-expanded', 'true'); } catch (_error) {}
+      }
+      showMenuMessage(permissionMenuEl,
+        stringFrom('loadingPermissions', 'Loading permissions…'), '');
+      var catalog = await loadPermissionCatalog();
+      if (disposed || !permissionMenuOpen) return;
+      if (catalog === null) {
+        showMenuMessage(permissionMenuEl,
+          stringFrom('permissionUnavailable', 'Permission directory unavailable'), '');
+        renderPermissionChip();
+        return;
+      }
+      // Writability is unknown until describe answers; an unreachable
+      // describe still renders the directory, just read-only.
+      await loadPermissionSettings(false);
+      if (disposed || !permissionMenuOpen) return;
+      renderPermissionMenu(catalog);
+      renderPermissionChip();
+    }
+
+    /**
+     * Paint the preset directory. `dsh-selected` marks the ACTIVE SESSION's
+     * value; `dsh-default` marks what newly created sessions would start
+     * from. They are different things and the menu says so explicitly.
+     */
+    function renderPermissionMenu(catalog) {
+      if (!permissionMenuEl) return;
+      try {
+        permissionMenuEl.replaceChildren();
+        permissionMenuEl.removeAttribute('collapsed');
+        permissionMenuEl.style.display = '';
+      } catch (_error) {
+        return;
+      }
+      var options = catalog && Array.isArray(catalog.options) ? catalog.options : [];
+      var defaultOptions = catalog && Array.isArray(catalog.defaultOptions)
+        ? catalog.defaultOptions : [];
+      if (options.length === 0) {
+        showMenuMessage(permissionMenuEl,
+          stringFrom('permissionUnavailable', 'Permission directory unavailable'), '');
+        return;
+      }
+      var defaultPreset = currentDefaultPreset();
+      for (var i = 0; i < options.length; i++) {
+        var option = options[i];
+        if (!option || nonEmptyString(option.value) === null) continue;
+        var writableHere = isDefaultWritablePreset(option.value, defaultOptions)
+          && option.value !== 'auto' && option.value !== 'custom';
+        permissionMenuEl.appendChild(buildControlRow({
+          className: 'dsh-ui-control-row',
+          permission: option.value,
+          label: permissionLabelOf(option.value, option.name),
+          description: typeof option.description === 'string' ? option.description : '',
+          selected: permissionCurrentValue === option.value,
+          defaultMarker: defaultPreset !== '' && option.value === defaultPreset,
+          defaultLabel: stringFrom('defaultPermission', 'Default'),
+          disabled: permissionReadOnly || !writableHere || permissionSaving,
+          onClick: (function (value) {
+            return function () { void savePermissionDefault(value); };
+          })(option.value),
+        }));
+      }
+      // The honesty footnote: rc.1 has no session-permission setter.
+      var footnote = htmlNode('div', 'dsh-ui-control-footnote');
+      footnote.textContent = stringFrom('permissionSwitchNote',
+        'Only the new-session default changes; this session is unchanged');
+      permissionMenuEl.appendChild(footnote);
+    }
+
+    /**
+     * Write ONE preset as the new-session default — rc.1's only permission
+     * write path: a FRESH `settings.describe` for the current revision,
+     * then `settings.mutate`. The session's own permission is projections
+     * data and is never written, so the chip's main label cannot move.
+     */
+    async function savePermissionDefault(value) {
+      if (disposed || permissionSaving || permissionReadOnly) return;
+      if (!permissionVisible || value === 'auto' || value === 'custom') return;
+      var catalog = permissionCatalog;
+      if (catalog === null) return;
+      if (!isDefaultWritablePreset(value,
+          Array.isArray(catalog.defaultOptions) ? catalog.defaultOptions : [])) return;
+      permissionSaving = true;
+      try {
+        // Fresh describe → the mutate carries the CURRENT revision (the
+        // open-time describe may already be stale).
+        var view = await loadPermissionSettings(true);
+        if (disposed) return;
+        if (view === null || view.permission === null || view.writable !== true) {
+          permissionSettings = null;
+          markPermissionReadOnly();
+          return;
+        }
+        var response = await rpc('settings.mutate', {
+          ns: 'permission',
+          ops: [{ op: 'set', path: ['defaultPreset'], value: value }],
+          expectedRevision: view.permission.revision,
+        });
+        if (disposed) return;
+        // Fold the answer back so the default sub-label and marker move
+        // without a third describe.
+        var nextView = parseDescribeView(response);
+        if (nextView !== null && nextView.permission !== null) {
+          permissionSettings = nextView;
+          permissionReadOnly = nextView.writable !== true;
+          permissionReadOnlyReason = permissionReadOnly
+            ? stringFrom('permissionReadOnly',
+                'This runtime does not support switching permissions') : '';
+        }
+        var nextDefault = currentDefaultPreset();
+        if (nextDefault === '') nextDefault = value;
+        catalog.defaultPreset = nextDefault;
+        // Deliberately explicit: only the new-session default changed.
+        setStatus(stringFrom('permissionDefaultSaved',
+          'New-session default updated; the current session is unchanged'));
+      } catch (error) {
+        if (disposed) return;
+        panelLog('dsh-zotero panel: settings.mutate failed: ' + rpcErrorText(error));
+        setStatus(rpcErrorText(error));
+        if (permissionSettings === null) markPermissionReadOnly();
+      } finally {
+        permissionSaving = false;
+        if (permissionMenuOpen && permissionCatalog !== null) {
+          renderPermissionMenu(permissionCatalog);
+        }
+        renderPermissionChip();
+      }
     }
 
     // -- DOM construction ----------------------------------------------------
@@ -3864,6 +4968,10 @@
     /** Build the full chrome into `container`; never uses innerHTML. */
     function buildUi() {
       ensureStylesheet(document, panelLog);
+      // A redraw rebuilds the chrome: any popup that was open belonged to
+      // the previous anchors, so the fresh ones must start closed.
+      closeModelMenu();
+      closePermissionMenu();
 
       // Root: vertical XUL box filling the shell body.
       rootEl = xulNode('vbox', 'dsh-ui-root');
@@ -3928,6 +5036,38 @@
       inputEl.setAttribute('placeholder',
         stringFrom('composerPlaceholder', 'Type a message…'));
       inputEl.style.flex = '1 1 auto';
+      // R3/R4 session controls: each chip sits in the composer row to the
+      // LEFT of the icon buttons (bottom-aligned with the textarea, the same
+      // seam dsh-browser uses for its composer footer) and owns an
+      // absolutely-positioned popup that hangs above the composer.
+      modelControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-model-wrap');
+      modelChipEl = htmlNode('button', 'dsh-ui-model');
+      modelMenuEl = htmlNode('div', 'dsh-ui-control-menu');
+      try { modelChipEl.setAttribute('type', 'button'); } catch (_error) {}
+      modelChipEl.setAttribute('role', 'button');
+      modelChipEl.setAttribute('aria-haspopup', 'listbox');
+      modelChipEl.setAttribute('aria-expanded', 'false');
+      modelMenuEl.setAttribute('role', 'listbox');
+      modelMenuEl.setAttribute('collapsed', 'true');
+      modelMenuEl.style.display = 'none';
+      modelControlEl.appendChild(modelChipEl);
+      modelControlEl.appendChild(modelMenuEl);
+
+      permissionControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-permission-wrap');
+      permissionChipEl = htmlNode('button', 'dsh-ui-permission');
+      permissionMenuEl = htmlNode('div', 'dsh-ui-control-menu');
+      try { permissionChipEl.setAttribute('type', 'button'); } catch (_error) {}
+      permissionChipEl.setAttribute('role', 'button');
+      permissionChipEl.setAttribute('aria-haspopup', 'listbox');
+      permissionChipEl.setAttribute('aria-expanded', 'false');
+      permissionMenuEl.setAttribute('role', 'listbox');
+      permissionMenuEl.setAttribute('collapsed', 'true');
+      permissionMenuEl.style.display = 'none';
+      permissionControlEl.appendChild(permissionChipEl);
+      permissionControlEl.appendChild(permissionMenuEl);
+      // Hidden until session.projections advertises a `permissions` value.
+      permissionControlEl.setAttribute('collapsed', 'true');
+      permissionControlEl.style.display = 'none';
       // Icon-only (user requirement): the glyph is a CSS background-image, so
       // it paints regardless of font inheritance; aria-label + title carry
       // the accessible name and the tooltip.
@@ -3939,6 +5079,8 @@
       imageButtonEl.textContent = '';
       sendEl = button('dsh-ui-send', 'send', 'Send');
       composerEl.appendChild(inputEl);
+      composerEl.appendChild(modelControlEl);
+      composerEl.appendChild(permissionControlEl);
       composerEl.appendChild(imageButtonEl);
       composerEl.appendChild(sendEl);
 
@@ -3984,6 +5126,41 @@
       };
       listen(imageButtonEl, 'click', imageButtonHandler);
       listen(imageButtonEl, 'command', imageButtonHandler);
+      // Session controls: click toggles the popup; Escape and a click
+      // anywhere outside both anchors close it. A disabled chip (no ready
+      // session, provisional session, or a write in flight) is inert even
+      // under a host that force-dispatches the event.
+      var modelChipHandler = function () {
+        if (!modelChipEl || modelChipEl.disabled) return;
+        if (modelMenuOpen) closeModelMenu();
+        else void openModelMenu();
+      };
+      listen(modelChipEl, 'click', modelChipHandler);
+      var permissionChipHandler = function () {
+        if (!permissionChipEl || permissionChipEl.disabled) return;
+        if (permissionMenuOpen) closePermissionMenu();
+        else void openPermissionMenu();
+      };
+      listen(permissionChipEl, 'click', permissionChipHandler);
+      var closeControlsOnEscape = function (event) {
+        if (!event || (event.key !== 'Escape' && event.keyCode !== 27)) return;
+        if (modelMenuOpen) closeModelMenu();
+        if (permissionMenuOpen) closePermissionMenu();
+      };
+      listen(modelChipEl, 'keydown', closeControlsOnEscape);
+      listen(permissionChipEl, 'keydown', closeControlsOnEscape);
+      // Outside-click: only when the host document exposes the listener API
+      // (the unit-test fake document does not, so the seam is skipped there).
+      if (document && typeof document.addEventListener === 'function') {
+        listen(document, 'click', function (event) {
+          var target = event ? event.target : null;
+          if (!target) return;
+          if (containsNode(modelControlEl, target)) return;
+          if (containsNode(permissionControlEl, target)) return;
+          if (modelMenuOpen) closeModelMenu();
+          if (permissionMenuOpen) closePermissionMenu();
+        });
+      }
       var sendHandler = function () {
         var work = running ? stopTurn() : send();
         void work.catch(function (error) {
@@ -4081,6 +5258,13 @@
         input: inputEl,
         imageButton: imageButtonEl,
         send: sendEl,
+        // R3/R4 session controls.
+        modelControl: modelControlEl,
+        modelChip: modelChipEl,
+        modelMenu: modelMenuEl,
+        permissionControl: permissionControlEl,
+        permissionChip: permissionChipEl,
+        permissionMenu: permissionMenuEl,
       };
     }
 
@@ -4151,6 +5335,51 @@
         imageBarEl = null;
       }
       imageButtonEl = null;
+
+      // Session controls (R3/R4): every async continuation fences on
+      // `disposed` PLUS its sequence token, so bumping both tokens here
+      // makes a late projections/selectModel/describe settlement inert.
+      // Menus are emptied and every cache is dropped so a future instance
+      // starts cold.
+      controlsSeq += 1;
+      modelSelectSeq += 1;
+      controlsLoadedFor = null;
+      currentModel = null;
+      modelCatalog = null;
+      modelCatalogPromise = null;
+      modelCatalogFailed = false;
+      modelCatalogError = '';
+      modelMenuOpen = false;
+      modelSelecting = false;
+      permissionVisible = false;
+      permissionCurrentValue = '';
+      permissionCatalog = null;
+      permissionCatalogPromise = null;
+      permissionSettings = null;
+      permissionSettingsPromise = null;
+      permissionReadOnly = false;
+      permissionReadOnlyReason = '';
+      permissionMenuOpen = false;
+      permissionSaving = false;
+      if (modelMenuEl) {
+        try { modelMenuEl.replaceChildren(); } catch (_error) { /* detached */ }
+        modelMenuEl = null;
+      }
+      if (permissionMenuEl) {
+        try { permissionMenuEl.replaceChildren(); } catch (_error) { /* detached */ }
+        permissionMenuEl = null;
+      }
+      if (modelControlEl) {
+        try { modelControlEl.replaceChildren(); } catch (_error) { /* detached */ }
+        modelControlEl = null;
+      }
+      if (permissionControlEl) {
+        try { permissionControlEl.replaceChildren(); } catch (_error) { /* detached */ }
+        permissionControlEl = null;
+      }
+      modelChipEl = null;
+      permissionChipEl = null;
+
       win = null;
 
       try {
