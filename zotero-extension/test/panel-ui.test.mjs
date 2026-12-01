@@ -531,6 +531,8 @@ function makeContextCollector(mode = 'value') {
     captures: 0,
     /** current reader selection the poll sees */
     selection: '',
+    /** source label shown on the quote card */
+    title: 'MOON reader',
     /** make getReaderSelection throw (reader gone) */
     selectionThrows: false,
     /** make getActiveReader reject (no usable reader) */
@@ -545,6 +547,10 @@ function makeContextCollector(mode = 'value') {
         if (collector.selectionThrows) throw new Error('reader gone');
         assert.ok(reader && reader.fakeReader, 'the selection read must name a resolved reader');
         return collector.selection;
+      },
+      getReaderTitle(reader) {
+        assert.ok(reader && reader.fakeReader, 'the title read must name a resolved reader');
+        return collector.title;
       },
     },
     async capture() {
@@ -823,76 +829,113 @@ test('session.create failure shows a status, does not crash, and leaves the comp
 });
 
 // ===========================================================================
-// 3. reader-selection auto-quote (replaces the old 📎 attach button)
+// 3. reader quote card (dsh-browser-style; replaces the old 📎 attach button)
 // ===========================================================================
 
-test('a new reader selection is pulled into the composer as a quoted block', async () => {
+/** The pending quote card rendered directly above the composer. */
+function pendingQuoteCard(fixture) {
+  const cards = findByClass(fixture.container, 'dsh-ui-quote-card');
+  assert.equal(cards.length, 1, 'exactly one pending quote card');
+  const card = cards[0];
+  return {
+    card,
+    quote: oneByClass(card, 'dsh-ui-quote-text').textContent,
+    label: oneByClass(card, 'dsh-ui-quote-chip-label').textContent,
+    source: oneByClass(card, 'dsh-ui-quote-source').textContent,
+    dismiss: oneByClass(card, 'dsh-ui-quote-dismiss'),
+  };
+}
+
+test('a reader selection attaches a quote card; the composer keeps only the user words', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 0,
+    'no card while nothing is selected');
   assert.equal(els.input.value, '', 'composer starts empty');
+
   f.contextCollector.selection = 'matrix geometry matters here';
   await fireSelectionPoll(f);
 
-  assert.equal(els.input.value, '> matrix geometry matters here\n\n',
-    'selection appears immediately, quoted, with a blank line to type below');
-  // No separate context RPC — the quote is part of the message text.
+  const attached = pendingQuoteCard(f);
+  assert.equal(attached.quote, 'matrix geometry matters here');
+  assert.equal(attached.label, '1 处引用', 'chip label matches dsh-browser wording');
+  assert.equal(attached.source, 'MOON reader', 'source label is the reader title');
+  assert.equal(els.input.value, '',
+    'the selection is NOT dumped into the textarea — that was the complaint');
+  // No separate context RPC — the quote is folded into the message on send.
   assert.equal(callsWith(f, 'context.share').length, 0);
 });
 
-test('a newer selection replaces the quote and preserves the typed question', async () => {
+test('a newer selection replaces the card and leaves the typed message untouched', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'first passage';
   await fireSelectionPoll(f);
-  els.input.value = els.input.value + 'what does this claim?';
-  assert.ok(els.input.value.includes('what does this claim?'));
+  els.input.value = 'what does this claim?';
 
   f.contextCollector.selection = 'second passage';
   await fireSelectionPoll(f);
 
-  assert.ok(els.input.value.startsWith('> second passage\n\n'),
-    'the new selection becomes the quote');
-  assert.ok(els.input.value.endsWith('what does this claim?'),
-    'the question typed after the old quote survives the swap');
-  assert.ok(!els.input.value.includes('first passage'),
-    'the replaced quote is gone');
+  const attached = pendingQuoteCard(f);
+  assert.equal(attached.quote, 'second passage');
+  assert.equal(els.input.value, 'what does this claim?',
+    'the user words are never rewritten by a selection change');
 });
 
-test('a persistent selection never re-inserts', async () => {
+test('a persistent selection keeps exactly one card', async () => {
   const f = setup();
   await f.ui.render();
-  const els = f.ui.getElements();
 
   f.contextCollector.selection = 'same words';
   await fireSelectionPoll(f);
-  const once = els.input.value;
+  const first = oneByClass(f.container, 'dsh-ui-quote-text').textContent;
   await fireSelectionPoll(f);
   await fireSelectionPoll(f);
 
-  assert.equal(els.input.value, once, 'no duplicates while the selection persists');
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 1,
+    'no duplicate cards while the selection persists');
+  assert.equal(oneByClass(f.container, 'dsh-ui-quote-text').textContent, first);
 });
 
-test('if the user deletes the quote, a fresh selection re-prepends it', async () => {
+test('the card × dismisses the quote without touching the typed message', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  f.contextCollector.selection = 'discardable quote';
+  f.contextCollector.selection = 'passage to drop';
   await fireSelectionPoll(f);
-  els.input.value = 'my own text';
-  assert.equal(els.input.value, 'my own text');
+  els.input.value = 'my question stays';
+  const attached = pendingQuoteCard(f);
 
-  f.contextCollector.selection = 'wanted after all';
-  await fireSelectionPoll(f);
+  attached.dismiss.dispatch('command');
+  await flush();
 
-  assert.equal(els.input.value, '> wanted after all\n\nmy own text');
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 0);
+  assert.equal(els.input.value, 'my question stays');
+  assert.equal(els.quoteBar.getAttribute('collapsed'), 'true');
 });
 
-test('a long selection is truncated for the composer', async () => {
+test('clearing the highlight keeps the captured quote (dsh-browser behaviour)', async () => {
+  const f = setup();
+  await f.ui.render();
+
+  f.contextCollector.selection = 'captured then highlight cleared';
+  await fireSelectionPoll(f);
+
+  // The user clicks elsewhere: the reader selection collapses to nothing.
+  f.contextCollector.selection = '';
+  await fireSelectionPoll(f);
+
+  const attached = pendingQuoteCard(f);
+  assert.equal(attached.quote, 'captured then highlight cleared',
+    'the quote survives the highlight being cleared; the × is how it goes away');
+});
+
+test('a long selection is truncated and marked on the card', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
@@ -900,9 +943,12 @@ test('a long selection is truncated for the composer', async () => {
   f.contextCollector.selection = 'x'.repeat(5000);
   await fireSelectionPoll(f);
 
-  assert.ok(els.input.value.length < 1700,
-    'a huge selection must not flood the composer');
-  assert.ok(els.input.value.includes('…'), 'the cut is marked');
+  const attached = pendingQuoteCard(f);
+  assert.ok(attached.quote.length < 1700,
+    'a huge selection must not flood the card');
+  assert.ok(attached.quote.includes('…'), 'the cut is marked');
+  assert.ok(attached.quote.includes('（已截断）'), 'the card says it was truncated');
+  assert.equal(els.input.value, '');
 });
 
 test('a missing or throwing reader never crashes the poll', async () => {
@@ -914,13 +960,13 @@ test('a missing or throwing reader never crashes the poll', async () => {
   const facade = f.contextCollector.facade;
   f.contextCollector.facade = null;
   await assert.doesNotReject(() => fireSelectionPoll(f));
-  assert.equal(els.input.value, '');
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 0);
 
   f.contextCollector.facade = facade;
   f.contextCollector.selection = 'visible in the reader';
   f.contextCollector.selectionThrows = true;
   await assert.doesNotReject(() => fireSelectionPoll(f));
-  assert.equal(els.input.value, '');
+  assert.equal(findByClass(f.container, 'dsh-ui-quote-card').length, 0);
 
   // getActiveReader itself failing (no usable reader) is also survivable.
   f.contextCollector.selectionThrows = false;
@@ -930,6 +976,90 @@ test('a missing or throwing reader never crashes the poll', async () => {
 
   // The poll kept running after every failure.
   assert.ok(f.timers.some((entry) => entry.delay === 500));
+});
+
+test('sending with a quote folds it into the prompt and renders the card, not its fence', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.contextCollector.selection = 'the quoted passage';
+  await fireSelectionPoll(f);
+  els.input.value = 'explain this';
+
+  f.panelClient.calls.length = 0; // only observe the send's rpcs
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(callsWith(f, 'context.share').length, 0,
+    'the quote rides inside the message; no side-channel RPC');
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1);
+  const sent = prompt[0].payload.content[0].text;
+  assert.ok(sent.startsWith('[quoted reader text nonce="'), 'nonce-fenced storage form');
+  assert.ok(sent.includes('the quoted passage'));
+  assert.ok(sent.includes('Source: MOON reader'));
+  assert.ok(sent.endsWith('explain this'), 'user words follow the fence');
+
+  // The transcript shows the card, never the fence.
+  const userBubbles = findByClass(els.messages, 'dsh-ui-bubble-user');
+  assert.equal(userBubbles.length, 1);
+  const transcriptCard = oneByClass(userBubbles[0], 'dsh-ui-quote-card');
+  assert.equal(oneByClass(transcriptCard, 'dsh-ui-quote-text').textContent, 'the quoted passage');
+  assert.equal(oneByClass(transcriptCard, 'dsh-ui-quote-chip-label').textContent,
+    '引用的阅读器内容', 'transcript label differs from the pending chip');
+  assert.equal(oneByClass(userBubbles[0], 'dsh-ui-user-words').textContent, 'explain this');
+  assert.equal(userBubbles[0].textContent.includes('[quoted reader text'), false,
+    'the storage fence must never be shown');
+
+  assert.equal(els.input.value, '', 'composer cleared after send');
+  assert.equal(findByClass(els.quoteBar, 'dsh-ui-quote-card').length, 0,
+    'sending consumes the PENDING quote; the transcript card remains');
+  assert.equal(findByClass(els.messages, 'dsh-ui-quote-card').length, 1,
+    'the transcript keeps exactly the sent quote card');
+});
+
+test('a quote-only send (no typed words) is allowed', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  f.contextCollector.selection = 'just this quote';
+  await fireSelectionPoll(f);
+  els.send.dispatch('command');
+  await flush();
+
+  const prompt = callsWith(f, 'session.prompt');
+  assert.equal(prompt.length, 1);
+  assert.ok(prompt[0].payload.content[0].text.includes('just this quote'));
+});
+
+test('a stored quote message renders as a card, not its fence (session resume)', async () => {
+  // What send() stored for the previous session; a resume only has this text.
+  const stored = loadUi().composeSelectionMessage(
+    { title: 'MOON reader', quote: 'resumed quote body', truncated: false },
+    'asked after resume',
+  );
+  assert.ok(stored.startsWith('[quoted reader text nonce="'));
+
+  // session.history replays the stored user row.
+  const originalScript = defaultScript;
+  const panelClient = makePanelClient((method, payload) => {
+    if (method === 'session.history') return [{ kind: 'user', text: stored }];
+    return originalScript(method, payload);
+  });
+  const fixture = setup({ panelClient });
+  await fixture.ui.render();
+  await flush();
+
+  const bubble = oneByClass(fixture.container, 'dsh-ui-bubble-user');
+  const card = oneByClass(bubble, 'dsh-ui-quote-card');
+  assert.equal(oneByClass(card, 'dsh-ui-quote-text').textContent, 'resumed quote body');
+  assert.equal(oneByClass(card, 'dsh-ui-quote-chip-label').textContent, '引用的阅读器内容');
+  assert.equal(oneByClass(bubble, 'dsh-ui-user-words').textContent, 'asked after resume');
+  assert.equal(bubble.textContent.includes('[quoted reader text'), false,
+    'the storage fence must never be shown after a resume');
+  fixture.ui.dispose();
 });
 
 // ===========================================================================
@@ -959,37 +1089,6 @@ test('send without context: one session.prompt with the typed text, user bubble,
 
   assert.equal(els.input.value, '', 'composer cleared after send');
   assert.equal(callsWith(f, 'context.share').length, 0);
-});
-
-test('an auto-quoted selection travels inside the prompt, with no context RPC', async () => {
-  const f = setup();
-  await f.ui.render();
-  const els = f.ui.getElements();
-
-  f.contextCollector.selection = 'the quoted passage';
-  await fireSelectionPoll(f);
-  els.input.value = els.input.value + 'explain this';
-  assert.ok(els.input.value.includes('explain this'));
-
-  f.panelClient.calls.length = 0; // only observe the send's rpcs
-  els.send.dispatch('command');
-  await flush();
-
-  assert.equal(callsWith(f, 'context.share').length, 0,
-    'the quote is part of the message; no side-channel RPC');
-  const prompt = callsWith(f, 'session.prompt');
-  assert.equal(prompt.length, 1);
-  assert.deepEqual(prompt[0].payload, {
-    sessionId: 's1',
-    mode: 'queue',
-    content: [{ type: 'text', text: '> the quoted passage\n\nexplain this' }],
-  });
-
-  const userBubbles = findByClass(els.messages, 'dsh-ui-bubble-user');
-  assert.equal(userBubbles.length, 1);
-  assert.equal(userBubbles[0].textContent, '> the quoted passage\n\nexplain this',
-    'the user bubble shows exactly what was sent');
-  assert.equal(els.input.value, '', 'composer cleared after send');
 });
 
 test('Enter sends, Shift+Enter inserts a newline', async () => {
