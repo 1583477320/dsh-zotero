@@ -195,6 +195,36 @@ DSH bundle 配置（`dsh.profile.bundles` 中 `dsh-zotero-bridge` 的 `config`�
 | 图标按钮点了没反应 / 提示添加图片不可用 | 需要 `nsIFilePicker`：确认在真实主窗口上下文（`document.defaultView`）且 `Components`/`IOUtils` 可用；测试环境注入 `pickImages` 缝。选图后若一直转圈，检查是否触发单张/总量上限或解码失败提示 |
 | 权限菜单全是灰的 / 提示不支持切换 | **预期**：rc.1 无当前会话权限 setter，且 `settings.describe` 不可达或宿主 `writable:false` 时按设计只读。菜单脚注会说明只能改新会话默认值 |
 
+## 开发：改码后怎么重新加载
+
+改 **`zotero-extension/`**（bootstrap.js、src/*.js、manifest.json、panel-ui.js…）后，一条命令完成"升版本号 → 12 个交付 JS 语法检查 → 256 个测试 → 构建 XPI → distribution 安装 → 重启 Zotero"：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\dsh插件\dsh-zotero\scripts\reload-extension.ps1
+```
+
+常用开关：
+
+| 开关 | 作用 |
+| --- | --- |
+| `-Version 0.4.0` | 指定版本号（必须严格大于已装版本，否则 distribution 门拒绝） |
+| `-NoTest` | 跳过测试，快速看效果 |
+| `-BuildOnly` | 只构建不安装（产物在 `zotero-extension\dist\`） |
+
+不带 `-Version` 时脚本自动选择：已装版本的 patch +1（manifest 已手动升更高则沿用 manifest），因此**每次都会生效**。安装成功会显示 `完成：已装 X.X.X（active=True）`。
+
+> **为什么需要专门的脚本**：distribution 安装有三条硬约束——① 新版本号必须严格大于已装版本；② 必须先删 `prefs.js` 里的 `extensions.installedDistroAddon.dsh-zotero@dsh.local` marker 行，否则分布副本被忽略；③ 装完必须删除暂存的 `D:\Zotero\distribution` 目录，否则下次启动重复安装。手工做容易漏一步导致"改了没反应"。
+
+改 **`bridge-zotero/`**（host-api.ts、protocol.ts、server.ts…）后：
+
+```powershell
+cd D:\dsh插件\dsh-zotero
+pnpm --filter dsh-zotero-bridge test
+pnpm --filter dsh-zotero-bridge run typecheck
+pnpm --filter dsh-zotero-bridge run build
+```
+
+构建通过后，在对话里说一句**"桥接改了，重载"**——由 agent 调用插件管理器 `set_bundle` 完成宿主侧热重载，**Zotero 无需重启**，面板会自动断线重连。
 ## 开发
 
 在工作区根目录：
