@@ -156,13 +156,10 @@
   var STOP_ICON_URI = 'url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\''
     + ' viewBox=\'0 0 24 24\' fill=\'%23ffffff\'>'
     + '<rect x=\'6\' y=\'6\' width=\'12\' height=\'12\' rx=\'2\'/></svg>")';
-  /** The composer's icon-only 「添加图片」 button (picture glyph). */
+  /** The composer's icon-only 「添加图片」 button — a plus sign (user request). */
   var ADD_IMAGE_ICON_URI = 'url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\''
-    + ' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%234d6bfe\' stroke-width=\'2\''
-    + ' stroke-linecap=\'round\' stroke-linejoin=\'round\'>'
-    + '<rect x=\'3\' y=\'3\' width=\'18\' height=\'18\' rx=\'2\'/>'
-    + '<circle cx=\'8.5\' cy=\'8.5\' r=\'1.5\'/>'
-    + '<path d=\'M21 15l-5-5L5 21\'/></svg>")';
+    + ' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%23ffffff\' stroke-width=\'2.5\''
+    + ' stroke-linecap=\'round\'><path d=\'M12 5v14M5 12h14\'/></svg>")';
   /** How long a transient status line stays on screen. */
   var STATUS_TTL_MS = 6000;
   /** Max wait for `win.Image` to report a picked image's dimensions. */
@@ -2314,35 +2311,26 @@
     }
 
     /**
-     * Measure defensively: never throws.
+     * Measure defensively: never throws and NEVER rejects a file.
      *
-     * Three outcomes:
-     *  - `{width, height}`          — decoded and measured;
-     *  - `{width:0, height:0, degraded:true}` — ENVIRONMENTAL failure (no
-     *    `win.Image` constructor, decode timeout, reports no size). The file
-     *    itself may be fine; the caller accepts it without dimensions.
-     *  - `null`                     — the image was actually rejected by the
-     *    decoder (`img.onerror`): treat the bytes as corrupt and skip.
+     * Dimensions are metadata only, so every outcome other than a usable
+     * positive size degrades to `{0,0,degraded:true}` — including a decoder
+     * onerror. (A false "图片无法读取" on a perfectly good file was the live
+     * complaint; if the model itself cannot decode the image it will say so.)
      * @param {string} dataUri
-     * @returns {Promise<{width: number, height: number, degraded?: boolean}|null>}
+     * @returns {Promise<{width: number, height: number, degraded?: boolean}>}
      */
     async function measureImageSafe(dataUri) {
+      var degraded = function () { return { width: 0, height: 0, degraded: true }; };
       try {
         var value = await measureImage(dataUri);
-        if (!value || typeof value !== 'object') {
-          return { width: 0, height: 0, degraded: true };
-        }
+        if (!value || typeof value !== 'object') return degraded();
         var width = Math.round(Number(value.width));
         var height = Math.round(Number(value.height));
-        if (!(width > 0) || !(height > 0)) {
-          return { width: 0, height: 0, degraded: true };
-        }
+        if (!(width > 0) || !(height > 0)) return degraded();
         return { width: width, height: height };
-      } catch (error) {
-        // Only a decoder-rejected image is "unreadable". Everything else is
-        // a limitation of this window, not of the file.
-        if (messageOf(error).indexOf('decode failed') !== -1) return null;
-        return { width: 0, height: 0, degraded: true };
+      } catch (_error) {
+        return degraded();
       }
     }
 
@@ -2525,8 +2513,11 @@
           picked = await pickImages();
         } catch (error) {
           if (disposed) return;
-          panelLog('dsh-zotero panel: image picker failed: ' + messageOf(error));
-          setStatus(imageErrorText('imageDecodeFailed'));
+          var why = messageOf(error);
+          panelLog('dsh-zotero panel: image picker failed: ' + why);
+          // Carry the underlying reason: a bare "图片无法读取" hid whether
+          // the file could not be read from disk or merely not decoded.
+          setStatus(imageErrorText('imageDecodeFailed') + ' — ' + why);
           return;
         }
         if (disposed || !Array.isArray(picked) || picked.length === 0) return;
@@ -4379,6 +4370,17 @@
       return true;
     }
 
+    /** Which readiness check is failing, for a user-visible status line. */
+    function controlsNotReadyStatus() {
+      var why = disposed ? 'disposed'
+        : bridgeState !== 'ready' ? 'bridge=' + bridgeState
+        : currentSessionId === null ? 'no session'
+        : findSession(currentSessionId) === null ? 'session not in list'
+        : 'provisional session';
+      return stringFrom('controlsNotReady', 'The session is not ready yet')
+        + ' (' + why + ')';
+    }
+
     /** Mark the permission write path unavailable (menu → read-only). */
     function markPermissionReadOnly() {
       permissionReadOnly = true;
@@ -4939,7 +4941,7 @@
         // Previously a silent return: the chip looked dead. Say why.
         panelLog('dsh-zotero panel: model menu blocked (state=' + bridgeState
           + ', session=' + (currentSessionId === null ? 'null' : currentSessionId) + ')');
-        setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+        setStatus(controlsNotReadyStatus());
         return;
       }
       closePermissionMenu();
@@ -4966,7 +4968,7 @@
     async function openPermissionMenu() {
       if (disposed || permissionMenuOpen) return;
       if (!permissionVisible || !sessionControlsReady()) {
-        setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+        setStatus(controlsNotReadyStatus());
         return;
       }
       closeModelMenu();
@@ -5292,7 +5294,7 @@
         if (modelChipEl.disabled) {
           // A disabled chip used to swallow the click silently — the user
           // saw a control that "did nothing". Explain instead.
-          setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+          setStatus(controlsNotReadyStatus());
           return;
         }
         if (modelMenuOpen) closeModelMenu();
@@ -5302,7 +5304,7 @@
       var permissionChipHandler = function () {
         if (!permissionChipEl) return;
         if (permissionChipEl.disabled) {
-          setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+          setStatus(controlsNotReadyStatus());
           return;
         }
         if (permissionMenuOpen) closePermissionMenu();

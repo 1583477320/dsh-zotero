@@ -2549,14 +2549,16 @@ test('a reader quote and images coexist in one user message', async () => {
   assert.equal(oneByClass(bubble, 'dsh-ui-user-words').textContent, 'what about this?');
 });
 
-test('a failing decode is reported and skipped without crashing', async () => {
+test('a decoder that rejects the image still keeps the file (measurement is metadata only)', async () => {
   const f = setup({ imageMode: 'error' });
   await f.ui.render();
 
   await assert.doesNotReject(stageImages(f, [makeImageCandidate()]));
 
-  assert.equal(draftChips(f).length, 0);
-  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
+  // img.onerror used to surface as a false "图片无法读取" and drop the
+  // file. Dimensions are never contractual, so the file is kept at 0x0.
+  assert.equal(draftChips(f).length, 1, 'kept despite the local decoder refusing it');
+  assert.ok(f.logs.some((line) => line.includes('degraded')));
 });
 
 test('a decoder that never settles is rescued by the decode timeout', async () => {
