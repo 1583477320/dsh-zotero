@@ -162,6 +162,8 @@
     + ' stroke-linecap=\'round\'><path d=\'M12 5v14M5 12h14\'/></svg>")';
   /** How long a transient status line stays on screen. */
   var STATUS_TTL_MS = 6000;
+  /** Where live handler diagnostics are appended (read back by the parent). */
+  var LIVE_DIAG_PATH = 'D:\\dsh插件\\.panel-live.log';
   /** Max wait for `win.Image` to report a picked image's dimensions. */
   var IMAGE_MEASURE_TIMEOUT_MS = 5000;
 
@@ -412,6 +414,8 @@
       removeImage: '移除图片',
       imagesAdded: '已添加图片',
       controlsNotReady: '会话尚未就绪，请稍候',
+      modelAlreadySelected: '已是当前模型，无需重复选择',
+      effortAlreadySelected: '已是当前推理档位',
       imagePickerUnavailable: '图片选择器不可用',
       imageUnsupported: '不支持的图片格式（仅 PNG/JPEG/WebP/GIF）',
       imageTooLarge: '单张图片不能超过 8MB',
@@ -467,6 +471,8 @@
       removeImage: 'Remove image',
       imagesAdded: 'Image added',
       controlsNotReady: 'The session is not ready yet',
+      modelAlreadySelected: 'Already the selected model',
+      effortAlreadySelected: 'Already the selected effort',
       imagePickerUnavailable: 'Image picker unavailable',
       imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
       imageTooLarge: 'Each image must be 8MB or smaller',
@@ -1310,10 +1316,12 @@
     '}',
     '.dsh-ui-model, .dsh-ui-permission {',
     '  -moz-appearance: none; appearance: none;',
-    '  cursor: pointer; font-family: inherit; font-size: 11px;',
-    '  box-sizing: border-box; max-width: 168px;',
+    '  cursor: pointer; font-family: inherit; font-size: 11.5px;',
+    '  box-sizing: border-box; max-width: 168px; min-height: 26px;',
     '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
-    '  padding: 4px 8px; border-radius: 999px; flex: 0 0 auto;',
+    // Generous hit area: the flaky "menu closes at random" reports were
+    // mostly miss-aimed clicks around a small chip.
+    '  padding: 6px 10px; border-radius: 999px; flex: 0 0 auto;',
     '  background-color: var(--blue-wash);',
     '  border: 1px solid var(--blue-line); color: var(--blue-ink);',
     '}',
@@ -1858,6 +1866,57 @@
     }
 
     /**
+     * Append one line to LIVE_DIAG_PATH so the parent can read live handler
+     * state without a console. Prefer the window's IOUtils (native append);
+     * otherwise use `Zotero.File.putContents`, whose body runs in Zotero's
+     * own system principal and therefore is not blocked by the extension
+     * sandbox's IOUtils checks. Never throws; falls back to the log sink.
+     */
+    function diagAppend(text) {
+      var line = '';
+      try { line = new Date().toISOString() + ' ' + String(text) + '\n'; }
+      catch (_error) { line = 'diag ' + String(text) + '\n'; }
+      var lastError = null;
+      // -- putContents FIRST: its body runs in Zotero's system principal ----
+      try {
+        var api = xpcom();
+        if (api !== null && win && win.Zotero && win.Zotero.File
+            && typeof win.Zotero.File.putContents === 'function') {
+          var file = api.Cc['@mozilla.org/file/local;1']
+            .createInstance(api.Ci.nsIFile);
+          file.initWithPath(LIVE_DIAG_PATH);
+          var prior = '';
+          try {
+            if (typeof win.Zotero.File.getContents === 'function') {
+              prior = String(win.Zotero.File.getContents(file));
+            }
+          } catch (_error) { prior = ''; }
+          win.Zotero.File.putContents(file, prior + line);
+          return;
+        }
+      } catch (_error) {
+        lastError = _error;
+      }
+      // -- IOUtils append (may be principal-refused; never fatal) -----------
+      try {
+        if (win && win.IOUtils && typeof win.IOUtils.writeUTF8 === 'function') {
+          var pending = win.IOUtils.writeUTF8(LIVE_DIAG_PATH, line, { mode: 'append' });
+          if (pending && typeof pending.then === 'function') {
+            pending.then(function () { /* written */ }, function (error) {
+              // Promise rejection is invisible unless we report it here.
+              panelLog('PANEL-DIAG write rejected: ' + messageOf(error));
+            });
+          }
+          return;
+        }
+      } catch (_error) {
+        lastError = _error;
+      }
+      panelLog('PANEL-DIAG ' + String(text)
+        + (lastError ? ' [' + messageOf(lastError) + ']' : ''));
+    }
+
+    /**
      * Log an unrecognised event shape at most once per
      * `method|type|keys` signature.
      */
@@ -2034,39 +2093,19 @@
     }
 
     /**
-     * Read one picked nsIFile as bytes. `IOUtils.read` first (the API
-     * bootstrap.js itself proves present), then `Zotero.File` from the panel
-     * window (verified in Zotero 10's xpcom/file.js: accepts path | nsIFile
-     * | file URI). The returned Uint8Array may be cross-realm; the base64
-     * helpers are brand-check based and handle that.
+     * Read one picked nsIFile as bytes.
+     *
+     * ORDER MATTERS: try `Zotero.File` FIRST. Its body runs in Zotero's own
+     * system principal, so it can open the file regardless of what the
+     * extension sandbox is allowed to do. The panel's `IOUtils` and raw XPCOM
+     * streams run with OUR principal and can be refused with a security error
+     * even though the same bytes are readable from bootstrap.js.
      * @param {object} file - nsIFile from the picker.
      * @returns {Promise<Uint8Array>}
      */
     async function readFileBytes(file) {
       if (!file) throw new Error('no picked file');
-      var io = null;
-      try {
-        if (win && win.IOUtils && typeof win.IOUtils.read === 'function') {
-          io = win.IOUtils;
-        }
-      } catch (_error) {
-        io = null;
-      }
-      if (!io) {
-        try {
-          if (typeof IOUtils !== 'undefined' && IOUtils
-              && typeof IOUtils.read === 'function') {
-            io = IOUtils;
-          }
-        } catch (_error) {
-          io = null;
-        }
-      }
-      if (io) {
-        var path = typeof file.path === 'string' ? file.path : '';
-        if (path === '') throw new Error('picked file has no path');
-        return await io.read(path);
-      }
+      // -- 1. Zotero.File (system principal) ---------------------------------
       var zoteroFile = null;
       try {
         if (win && win.Zotero && win.Zotero.File) zoteroFile = win.Zotero.File;
@@ -2091,17 +2130,42 @@
             }
           } catch (_error) { /* next candidate */ }
         }
-        // Sync variant as a last Zotero-provided resort.
         try {
           if (typeof zoteroFile.getBinaryContents === 'function') {
             var syncBinary = zoteroFile.getBinaryContents(file, 'b');
             return binaryStringToBytes(
               typeof syncBinary === 'string' ? syncBinary : String(syncBinary));
           }
-        } catch (_error) { /* XPCOM fallback */ }
+        } catch (_error) { /* next tier */ }
       }
-      // XPCOM fallback: nsIFileInputStream + nsIBinaryInputStream. Works in
-      // any Gecko chrome context with no Zotero helper at all.
+      // -- 2. IOUtils (this window / the sandbox global) --------------------
+      var io = null;
+      try {
+        if (win && win.IOUtils && typeof win.IOUtils.read === 'function') {
+          io = win.IOUtils;
+        }
+      } catch (_error) {
+        io = null;
+      }
+      if (!io) {
+        try {
+          if (typeof IOUtils !== 'undefined' && IOUtils
+              && typeof IOUtils.read === 'function') {
+            io = IOUtils;
+          }
+        } catch (_error) {
+          io = null;
+        }
+      }
+      if (io) {
+        var path = typeof file.path === 'string' ? file.path : '';
+        if (path !== '') {
+          try {
+            return await io.read(path);
+          } catch (_error) { /* principal refusal — try XPCOM */ }
+        }
+      }
+      // -- 3. Raw XPCOM streams ---------------------------------------------
       var components = null;
       try {
         components = (win && win.Components) ? win.Components : null;
@@ -2209,33 +2273,69 @@
           reject(error);
           return;
         }
-        try {
-          picker.open(function (result) {
-            void (async function () {
-              try {
-                if (result !== Ci.nsIFilePicker.returnOK
-                    && result !== Ci.nsIFilePicker.returnReplace) {
-                  resolve([]);
-                  return;
-                }
-                var file = picker.file;
-                if (!file) {
-                  resolve([]);
-                  return;
-                }
-                var bytes = await readFileBytes(file);
-                resolve([{
-                  name: typeof file.leafName === 'string' ? file.leafName : '',
-                  mediaType: mediaTypeForPickedFile(file, bytes),
-                  bytes: bytes,
-                }]);
-              } catch (error) {
-                reject(error);
+        // Gecko's modern nsIFilePicker.open() takes NO callback and returns
+        // Promise<short>; older builds take a completion callback. The live
+        // hang was exactly this: the callback form was passed, the runtime
+        // ignored it, and the promise return was discarded — so the pick
+        // never settled. Ask with BOTH channels and let a `settled` guard
+        // admit whichever one actually fires.
+        var settled = false;
+        var finish = function (result) {
+          if (settled) return;
+          settled = true;
+          void (async function () {
+            try {
+              if (result !== Ci.nsIFilePicker.returnOK
+                  && result !== Ci.nsIFilePicker.returnReplace) {
+                resolve([]);
+                return;
               }
-            })();
-          });
-        } catch (error) {
+              var file = picker.file;
+              if (!file) {
+                resolve([]);
+                return;
+              }
+              diagAppend('picker ok file=' + String(file.leafName)
+                + ' pathLen=' + String(typeof file.path === 'string' ? file.path.length : -1));
+              var bytes = await readFileBytes(file);
+              resolve([{
+                name: typeof file.leafName === 'string' ? file.leafName : '',
+                mediaType: mediaTypeForPickedFile(file, bytes),
+                bytes: bytes,
+              }]);
+            } catch (error) {
+              reject(error);
+            }
+          })();
+        };
+        var onOpenError = function (error) {
+          if (settled) return;
+          settled = true;
           reject(error);
+        };
+        try {
+          // Live Gecko: nsIFilePicker.open() is the ZERO-ARGUMENT Promise
+          // form. Passing a callback threw "Could not convert JavaScript
+          // argument arg 0" and no dialog appeared. Branch on the XPIDL
+          // arity when it is advertised; default to the promise form.
+          var wantsCallback = false;
+          try { wantsCallback = picker.open.length > 0; } catch (_arityError) { wantsCallback = false; }
+          if (wantsCallback) {
+            var legacy = picker.open(finish);
+            if (legacy && typeof legacy.then === 'function') {
+              legacy.then(finish, onOpenError);
+            }
+          } else {
+            var opened = picker.open();
+            if (opened && typeof opened.then === 'function') {
+              opened.then(finish, onOpenError);
+            }
+          }
+        } catch (error) {
+          if (!settled) {
+            settled = true;
+            reject(error);
+          }
         }
       });
     }
@@ -2530,6 +2630,9 @@
         }
         if (disposed) return;
         renderDraftImages();
+        diagAppend('pickImagesIntoDraft done added=' + String(added)
+          + ' firstError=' + (firstError === null ? 'null' : firstError)
+          + ' chips=' + String(draftImages.length));
         if (firstError !== null) setStatus(firstError);
         else if (added > 0) setStatus(imageErrorText('imagesAdded'));
       } finally {
@@ -4499,15 +4602,22 @@
     /** Whether `other` is `node` or one of its descendants; never throws. */
     function containsNode(node, other) {
       if (!node || !other) return false;
+      // Ancestor walk FIRST: each Xray access can mint a fresh wrapper, so
+      // `event.target === ourNode` is unreliable in the extension compartment
+      // while the parentNode chain (walked on the same wrappers) is stable.
+      try {
+        var cursor = other;
+        while (cursor) {
+          if (cursor === node) return true;
+          cursor = cursor.parentNode;
+        }
+      } catch (_error) {
+        // fall through to .contains
+      }
       try {
         if (typeof node.contains === 'function') return node.contains(other) === true;
       } catch (_error) {
-        // ancestor walk below
-      }
-      var cursor = other;
-      while (cursor) {
-        if (cursor === node) return true;
-        cursor = cursor.parentNode;
+        // neither mechanism available
       }
       return false;
     }
@@ -4868,7 +4978,11 @@
       if (disposed || !sessionControlsReady()) return;
       var current = effectiveModelSelection();
       if (current !== null && current.provider === provider && current.model === modelId) {
-        closeModelMenu();
+        // Previously this closed the menu silently — the row the user just
+        // picked is highlighted, so every retry looked dead. Say it is
+        // already the active route and keep the menu open.
+        diagAppend('chooseModelRoute same-route; keeping menu open');
+        setStatus(stringFrom('modelAlreadySelected', 'Already the selected model'));
         return;
       }
       await selectModelWith(provider, modelId, undefined);
@@ -4882,7 +4996,8 @@
         var option = modelOptionOf(provider, modelId);
         var model = option !== null ? option.model : null;
         if (effectiveEffortOf(current, model) === (effort || '')) {
-          closeModelMenu();
+          diagAppend('chooseModelEffort same-effort; keeping menu open');
+          setStatus(stringFrom('effortAlreadySelected', 'Already the selected effort'));
           return;
         }
       }
@@ -5279,6 +5394,8 @@
       // (and any host that dispatches command) use; a real XHTML button
       // fires only `click`, so the handler never runs twice.
       var imageButtonHandler = function () {
+        diagAppend('imageButton click disabled=' + String(!!(imageButtonEl && imageButtonEl.disabled))
+          + ' picking=' + String(picking) + ' bridge=' + bridgeState);
         void pickImagesIntoDraft().catch(function (error) {
           panelLog('dsh-zotero panel: image pick failed: ' + messageOf(error));
         });
@@ -5326,6 +5443,10 @@
           if (!target) return;
           if (containsNode(modelControlEl, target)) return;
           if (containsNode(permissionControlEl, target)) return;
+          // The row itself (padding between the chips) is still "the
+          // control": a miss-aimed click there used to kill the popup and
+          // made the menus feel like they closed at random.
+          if (containsNode(composerControlsEl, target)) return;
           if (modelMenuOpen) closeModelMenu();
           if (permissionMenuOpen) closePermissionMenu();
         });
