@@ -1089,6 +1089,15 @@ function mountPanelUiForWindow(win) {
       },
       saveSessionId: writeSessionIdPref,
       loadSessionId: readSessionIdPref,
+      // Explicit window timers: the addon sandbox may not expose a global
+      // setTimeout, and the selection poll (and status TTL) must not silently
+      // die without one. A Gecko window always has both.
+      setTimeoutImpl: function (fn, delay) {
+        try { return win.setTimeout(fn, delay); } catch (_error) { return 0; }
+      },
+      clearTimeoutImpl: function (id) {
+        try { win.clearTimeout(id); } catch (_error) { /* already fired */ }
+      },
     });
   } catch (error) {
     // The panel keeps its placeholder; the tools are unaffected.

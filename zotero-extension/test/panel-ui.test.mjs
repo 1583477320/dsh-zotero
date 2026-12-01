@@ -516,9 +516,14 @@ function makeBridgeClient(initialState = 'ready') {
 /**
  * Fake context collector. `mode`: 'value' (default) | 'null' | 'throw'.
  *
- * Also doubles as the reader-selection source for the auto-quote poll:
- * `collector.selection` is what `facade.getReaderSelection()` returns, and
- * `collector.selectionThrows` makes it throw (reader mid-teardown).
+ * Its `facade` models the REAL contract the panel relies on: resolve the
+ * reader with async `getActiveReader()`, then call `getReaderSelection(reader)`.
+ * An earlier fake that answered a bare `getReaderSelection()` hid a live bug
+ * (the panel called it with no reader, got '', and never quoted anything).
+ *
+ * `collector.selection` is the reader's selection; `collector.selectionThrows`
+ * makes the read throw (reader mid-teardown); `collector.readerThrows` makes
+ * `getActiveReader` reject.
  */
 function makeContextCollector(mode = 'value') {
   const collector = {
@@ -528,9 +533,17 @@ function makeContextCollector(mode = 'value') {
     selection: '',
     /** make getReaderSelection throw (reader gone) */
     selectionThrows: false,
+    /** make getActiveReader reject (no usable reader) */
+    readerThrows: false,
     facade: {
-      getReaderSelection() {
+      async getActiveReader() {
+        if (collector.readerThrows) throw new Error('no active reader');
+        // No reader when there is no selection — mirrors a closed reader tab.
+        return collector.selection === '' ? null : { fakeReader: true };
+      },
+      getReaderSelection(reader) {
         if (collector.selectionThrows) throw new Error('reader gone');
+        assert.ok(reader && reader.fakeReader, 'the selection read must name a resolved reader');
         return collector.selection;
       },
     },
@@ -640,17 +653,18 @@ function setup(options = {}) {
  *
  * Status timers are 6000ms and the poll is 500ms, so the delay identifies it
  * without depending on scheduling order. The fired entry is removed and the
- * poll's own reschedule is then the next 500ms entry.
+ * poll's own reschedule is then the next 500ms entry. Returns the tick's
+ * promise because the tick awaits the (async) facade.
  * @param {object} fixture - from setup().
- * @returns {void}
+ * @returns {Promise<void>}
  */
-function fireSelectionPoll(fixture) {
+async function fireSelectionPoll(fixture) {
   const index = fixture.timers.findIndex(
     (entry) => entry.delay === 500 && !fixture.timerState.cleared.has(entry.id),
   );
   assert.ok(index !== -1, 'expected the 500ms selection poll to be scheduled');
   const entry = fixture.timers.splice(index, 1)[0];
-  entry.fn();
+  await entry.fn();
 }
 
 /** rpc calls with a given method, in call order. */
@@ -819,7 +833,7 @@ test('a new reader selection is pulled into the composer as a quoted block', asy
 
   assert.equal(els.input.value, '', 'composer starts empty');
   f.contextCollector.selection = 'matrix geometry matters here';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
 
   assert.equal(els.input.value, '> matrix geometry matters here\n\n',
     'selection appears immediately, quoted, with a blank line to type below');
@@ -833,12 +847,12 @@ test('a newer selection replaces the quote and preserves the typed question', as
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'first passage';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
   els.input.value = els.input.value + 'what does this claim?';
   assert.ok(els.input.value.includes('what does this claim?'));
 
   f.contextCollector.selection = 'second passage';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
 
   assert.ok(els.input.value.startsWith('> second passage\n\n'),
     'the new selection becomes the quote');
@@ -854,10 +868,10 @@ test('a persistent selection never re-inserts', async () => {
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'same words';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
   const once = els.input.value;
-  fireSelectionPoll(f);
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
+  await fireSelectionPoll(f);
 
   assert.equal(els.input.value, once, 'no duplicates while the selection persists');
 });
@@ -868,12 +882,12 @@ test('if the user deletes the quote, a fresh selection re-prepends it', async ()
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'discardable quote';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
   els.input.value = 'my own text';
   assert.equal(els.input.value, 'my own text');
 
   f.contextCollector.selection = 'wanted after all';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
 
   assert.equal(els.input.value, '> wanted after all\n\nmy own text');
 });
@@ -884,14 +898,14 @@ test('a long selection is truncated for the composer', async () => {
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'x'.repeat(5000);
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
 
   assert.ok(els.input.value.length < 1700,
     'a huge selection must not flood the composer');
   assert.ok(els.input.value.includes('…'), 'the cut is marked');
 });
 
-test('a missing or throwing reader selection never crashes the poll', async () => {
+test('a missing or throwing reader never crashes the poll', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
@@ -899,14 +913,22 @@ test('a missing or throwing reader selection never crashes the poll', async () =
   // No facade at all: the collector fake still has one, so drop it.
   const facade = f.contextCollector.facade;
   f.contextCollector.facade = null;
-  assert.doesNotThrow(() => fireSelectionPoll(f));
+  await assert.doesNotReject(() => fireSelectionPoll(f));
   assert.equal(els.input.value, '');
 
   f.contextCollector.facade = facade;
+  f.contextCollector.selection = 'visible in the reader';
   f.contextCollector.selectionThrows = true;
-  assert.doesNotThrow(() => fireSelectionPoll(f));
+  await assert.doesNotReject(() => fireSelectionPoll(f));
   assert.equal(els.input.value, '');
-  // The poll kept running after the error.
+
+  // getActiveReader itself failing (no usable reader) is also survivable.
+  f.contextCollector.selectionThrows = false;
+  f.contextCollector.readerThrows = true;
+  await assert.doesNotReject(() => fireSelectionPoll(f));
+  assert.equal(els.input.value, '');
+
+  // The poll kept running after every failure.
   assert.ok(f.timers.some((entry) => entry.delay === 500));
 });
 
@@ -945,7 +967,7 @@ test('an auto-quoted selection travels inside the prompt, with no context RPC', 
   const els = f.ui.getElements();
 
   f.contextCollector.selection = 'the quoted passage';
-  fireSelectionPoll(f);
+  await fireSelectionPoll(f);
   els.input.value = els.input.value + 'explain this';
   assert.ok(els.input.value.includes('explain this'));
 

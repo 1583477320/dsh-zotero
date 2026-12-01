@@ -42,7 +42,7 @@ test('the embedded manifest parses with the expected Zotero addon id', async () 
   assert.ok(manifestEntry, 'manifest.json missing from the XPI');
 
   const manifest = JSON.parse(manifestEntry.data.toString('utf8'));
-  assert.equal(manifest.version, '0.3.9', 'panel feature release version');
+  assert.equal(manifest.version, '0.3.10', 'panel feature release version');
   assert.equal(manifest.manifest_version, 2);
   assert.equal(manifest.applications.zotero.id, 'dsh-zotero@dsh.local');
   assert.equal(manifest.applications.zotero.strict_min_version, '10.0');

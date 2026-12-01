@@ -1477,13 +1477,23 @@
      * Read the active reader's current selection; empty when there is none or
      * reader access is unavailable. Never throws — the poll must survive a
      * reader that is mid-teardown.
-     * @returns {string} trimmed selection text.
+     *
+     * The facade's reader methods take the reader as an argument (the tool
+     * handler always resolves it first via `getActiveReader`), so this pulls
+     * the active reader before asking for its selection. `getActiveReader` is
+     * async, which makes the whole read async.
+     * @returns {Promise<string>} trimmed selection text.
      */
-    function readReaderSelection() {
+    async function readReaderSelection() {
       try {
         var facade = contextCollector && contextCollector.facade;
-        if (!facade || typeof facade.getReaderSelection !== 'function') return '';
-        var value = facade.getReaderSelection();
+        if (!facade) return '';
+        var reader = null;
+        if (typeof facade.getActiveReader === 'function') {
+          reader = await facade.getActiveReader();
+        }
+        if (!reader || typeof facade.getReaderSelection !== 'function') return '';
+        var value = facade.getReaderSelection(reader);
         if (value === null || value === undefined) return '';
         return String(value).trim();
       } catch (_error) {
@@ -1496,18 +1506,19 @@
      * composer as a quote. Change-based (not presence-based), so a selection
      * that simply persists never re-inserts while the user types. Reschedules
      * itself until disposed.
-     * @returns {void}
+     * @returns {Promise<void>}
      */
-    function pollReaderSelection() {
+    async function pollReaderSelection() {
       selectionPollTimer = null;
       if (disposed) return;
-      var selection = readReaderSelection();
+      var selection = await readReaderSelection();
+      // Disposal (or an explicit stop) may have happened while awaiting.
+      if (disposed || !selectionPolling) return;
       if (selection !== lastReaderSelection) {
         lastReaderSelection = selection;
         if (selection !== '') insertQuote(selection);
       }
-      if (!disposed && typeof setTimeoutImpl === 'function') {
-        selectionPolling = true;
+      if (typeof setTimeoutImpl === 'function') {
         selectionPollTimer = setTimeoutImpl(pollReaderSelection, SELECTION_POLL_MS);
       } else {
         selectionPolling = false;
