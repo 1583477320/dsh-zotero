@@ -377,7 +377,7 @@ test('isVisible()/getBody() refuse to speak for a detached record', () => {
   assert.equal(shell.setVisible(win, false), false, 'toggle cannot act on an orphan');
 });
 
-test('mount() builds a header (title + ×) and a body with a placeholder label', () => {
+test('mount() builds a header (whale + title + ×) and a body with a placeholder label', () => {
   const ns = loadNs();
   const { shell } = createShell(ns);
   const record = shell.mount(makeMainWindow());
@@ -388,8 +388,13 @@ test('mount() builds a header (title + ×) and a body with a placeholder label',
 
   assert.equal(header.tagName, 'HBOX');
   assert.equal(header.getAttribute('class'), 'dsh-zotero-panel-header');
-  assert.equal(header.children.length, 3, 'title, flexible spacer, close button');
-  const [title, spacer, close] = header.children;
+  assert.equal(header.children.length, 4, 'whale, title, flexible spacer, close button');
+  const [whale, title, spacer, close] = header.children;
+
+  // The dsh whale anchors the header to the product identity.
+  assert.equal(whale.tagName, 'IMAGE');
+  assert.equal(whale.getAttribute('class'), 'dsh-zotero-panel-whale');
+  assert.equal(whale.getAttribute('src'), 'chrome://dsh-zotero/deepseek-256.png');
 
   assert.equal(title.tagName, 'LABEL');
   assert.equal(title.getAttribute('class'), 'dsh-zotero-panel-title');
@@ -480,6 +485,10 @@ test('mount() injects exactly one stylesheet (#dsh-zotero-panel-style) on docume
   assert.match(style.textContent, /@media \(prefers-color-scheme: dark\)/);
   assert.match(style.textContent, /max-width:\s*25%/,
     'the panel must have a hard width ceiling: content-driven growth may not cover the paper');
+  assert.match(style.textContent, /\.dsh-zotero-panel-whale\s*\{/,
+    'the header whale needs its own sizing rule');
+  assert.match(style.textContent, /rgba\(255, 255, 255, 0\.96\)/,
+    'the header uses the dsh translucent-white surface');
 
   shell.mount(win);
   assert.equal(collectById(win.root, 'dsh-zotero-panel-style').length, 1,

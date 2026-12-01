@@ -20,12 +20,15 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
-/** The thirteen files that go into the XPI, in stable order. */
+/** The fourteen files that go into the XPI, in stable order. */
 export const XPI_FILES = [
   'manifest.json',
   'bootstrap.js',
   'chrome.manifest',
   'chrome/content/README.txt',
+  // The dsh whale: loaded by chrome://dsh-zotero/deepseek-256.png from the
+  // empty-state <image> and from the assistant-avatar CSS background.
+  'chrome/content/deepseek-256.png',
   'src/protocol.js',
   'src/discovery.js',
   'src/bridge-client.js',

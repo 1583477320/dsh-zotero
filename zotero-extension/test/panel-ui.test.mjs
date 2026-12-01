@@ -1663,6 +1663,45 @@ test('injected stylesheet caps intrinsic widths so long content cannot widen the
     'messages must be allowed to shrink instead of forcing the panel wider');
 });
 
+test('the empty state leads with the dsh whale, a greeting and a hint', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  assert.ok(String(els.empty.className).includes('dsh-ui-empty'));
+  const logo = els.empty.children[0];
+  assert.ok(logo, 'whale logo first');
+  assert.ok(String(logo.className).includes('dsh-ui-empty-logo'));
+  assert.equal(logo.getAttribute('src'), 'chrome://dsh-zotero/deepseek-256.png');
+
+  assert.equal(els.empty.children[1].textContent, '开始新对话吧');
+  assert.equal(els.empty.children[2].textContent,
+    '在阅读器中选中文字即可自动附带引用。');
+  // The empty node is not collapsed while the transcript is empty.
+  assert.notEqual(els.empty.getAttribute('collapsed'), 'true');
+});
+
+test('the panel paints in the dsh visual language (tokens, whale avatar, blue bubbles)', async () => {
+  const f = setup();
+  await f.ui.render();
+  const css = String(f.document.getElementById(f.uiModule.STYLE_ID).textContent || '');
+
+  // Design tokens copied from dsh-browser/src/panel/styles.css :root.
+  assert.match(css, /--canvas:\s*#f4f6fa;/);
+  assert.match(css, /--blue:\s*#4d6bfe;/);
+  assert.match(css, /--ink:\s*#182033;/);
+  assert.match(css, /Segoe UI Variable Text/);
+  // Dark mode only redefines tokens: one component source for both themes.
+  assert.match(css, /@media \(prefers-color-scheme: dark\)[\s\S]*?--canvas:\s*#17171c;/);
+
+  // The assistant whale is a ::before background, so streaming needs no DOM.
+  assert.match(css, /\.dsh-ui-bubble-assistant::before\s*\{[\s\S]*?url\(chrome:\/\/dsh-zotero\/deepseek-256\.png\)/);
+  // dsh user bubble: soft blue, asymmetric 15/15/5/15 radius.
+  assert.match(css, /\.dsh-ui-bubble-user\s*\{[\s\S]*?border-radius:\s*15px 15px 5px 15px;/);
+  // Composer is the rounded white dsh box.
+  assert.match(css, /\.dsh-ui-composer\s*\{[\s\S]*?border-radius:\s*17px;/);
+});
+
 // ===========================================================================
 // 11. approvals (research-based vocabulary, full implementation)
 // ===========================================================================

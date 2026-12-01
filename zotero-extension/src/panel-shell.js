@@ -104,6 +104,9 @@
   var FALLBACK_PLACEHOLDER = 'Panel loading soon…';
   var FALLBACK_CLOSE = 'Close panel';
 
+  /** The dsh whale in the panel header (chrome.manifest content package). */
+  var WHALE_URL = 'chrome://dsh-zotero/deepseek-256.png';
+
   // ---------------------------------------------------------------------------
   // Small safe DOM helpers (attribute-first, so they work for XUL and fakes)
   // ---------------------------------------------------------------------------
@@ -459,6 +462,13 @@
         stringFrom(strings, 'panelClose', FALLBACK_CLOSE));
       setButtonLabel(closeButton, '×');
 
+      // The dsh whale anchors the header to the product identity, matching
+      // the avatar and empty-state marks in the body.
+      var whale = makeElement(document, 'image');
+      setAttributeSafe(whale, 'class', 'dsh-zotero-panel-whale');
+      setAttributeSafe(whale, 'src', WHALE_URL);
+
+      appendSafe(header, whale);
       appendSafe(header, title);
       appendSafe(header, spacer);
       appendSafe(header, closeButton);
@@ -849,13 +859,19 @@
     '  z-index: 101;',
     '}',
     '.dsh-zotero-panel-header {',
-    '  background-color: #ececec;',
-    '  border-bottom: 1px solid #cfcfcf;',
-    '  min-height: 28px;',
-    '  padding: 3px 6px;',
+    '  background-color: rgba(255, 255, 255, 0.96);',
+    '  border-bottom: 1px solid #dce2ec;',
+    '  min-height: 34px;',
+    '  padding: 4px 8px;',
+    '}',
+    // The dsh whale, sized to sit beside the title without dominating it.
+    '.dsh-zotero-panel-whale {',
+    '  width: 19px; height: 19px;',
+    '  margin-right: 6px;',
+    '  border-radius: 6px;',
     '}',
     '.dsh-zotero-panel-title {',
-    '  color: #333333;',
+    '  color: #101828;',
     '  font-size: 12px;',
     '  font-weight: 600;',
     '  margin: 0 4px;',
@@ -865,8 +881,8 @@
     '  -moz-appearance: none;',
     '  background: transparent;',
     '  border: 0;',
-    '  border-radius: 3px;',
-    '  color: #555555;',
+    '  border-radius: 6px;',
+    '  color: #667085;',
     '  cursor: pointer;',
     '  font-size: 14px;',
     '  line-height: 1;',
@@ -874,24 +890,25 @@
     '  min-width: 22px;',
     '}',
     '.dsh-zotero-panel-close:hover {',
-    '  background-color: #d9d9d9;',
-    '  color: #111111;',
+    '  background-color: #eef1f7;',
+    '  color: #101828;',
     '}',
     '.dsh-zotero-panel-body {',
-    '  overflow: auto;',
-    '  padding: 8px;',
+    // No padding: the chat UI paints its own dsh canvas edge-to-edge.
+    '  padding: 0;',
+    '  overflow: hidden;',
     '}',
     '.dsh-zotero-panel-placeholder {',
     '  color: #888888;',
     '  font-size: 12px;',
     '}',
     '@media (prefers-color-scheme: dark) {',
-    '  .dsh-zotero-panel { background-color: #2b2b2f; border-left-color: #4a4a4f; }',
-    '  .dsh-zotero-panel-header { background-color: #333338; border-bottom-color: #4a4a4f; }',
-    '  .dsh-zotero-panel-title { color: #e6e6e6; }',
-    '  .dsh-zotero-panel-close { color: #bbbbbb; }',
-    '  .dsh-zotero-panel-close:hover { background-color: #4a4a4f; color: #ffffff; }',
-    '  .dsh-zotero-panel-placeholder { color: #9a9aa0; }',
+    '  .dsh-zotero-panel { background-color: #17171c; border-left-color: #454551; }',
+    '  .dsh-zotero-panel-header { background-color: rgba(35, 35, 43, 0.96); border-bottom-color: #34343e; }',
+    '  .dsh-zotero-panel-title { color: #f2f2f6; }',
+    '  .dsh-zotero-panel-close { color: #9a9aa6; }',
+    '  .dsh-zotero-panel-close:hover { background-color: #2e2e38; color: #ffffff; }',
+    '  .dsh-zotero-panel-placeholder { color: #9a9aa6; }',
     '}',
   ].join('\n');
 
