@@ -414,6 +414,7 @@
       selectImage: '选择图片',
       removeImage: '移除图片',
       imagesAdded: '已添加图片',
+      controlsNotReady: '会话尚未就绪，请稍候',
       imagePickerUnavailable: '图片选择器不可用',
       imageUnsupported: '不支持的图片格式（仅 PNG/JPEG/WebP/GIF）',
       imageTooLarge: '单张图片不能超过 8MB',
@@ -468,6 +469,7 @@
       selectImage: 'Select an image',
       removeImage: 'Remove image',
       imagesAdded: 'Image added',
+      controlsNotReady: 'The session is not ready yet',
       imagePickerUnavailable: 'Image picker unavailable',
       imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
       imageTooLarge: 'Each image must be 8MB or smaller',
@@ -2074,12 +2076,59 @@
       } catch (_error) {
         zoteroFile = null;
       }
-      if (zoteroFile
-          && typeof zoteroFile.getBinaryContentsAsync === 'function') {
-        var binary = await zoteroFile.getBinaryContentsAsync(file);
-        return binaryStringToBytes(
-          typeof binary === 'string' ? binary : String(binary),
-        );
+      if (zoteroFile) {
+        // nsIFile and path-string variants; either may be the one this
+        // Zotero build accepts (older builds wanted the path).
+        var candidates = [file];
+        try {
+          if (typeof file.path === 'string' && file.path !== '') {
+            candidates.push(file.path);
+          }
+        } catch (_error) { /* pathless nsIFile */ }
+        for (var c = 0; c < candidates.length; c++) {
+          try {
+            if (typeof zoteroFile.getBinaryContentsAsync === 'function') {
+              var binary = await zoteroFile.getBinaryContentsAsync(candidates[c]);
+              return binaryStringToBytes(
+                typeof binary === 'string' ? binary : String(binary));
+            }
+          } catch (_error) { /* next candidate */ }
+        }
+        // Sync variant as a last Zotero-provided resort.
+        try {
+          if (typeof zoteroFile.getBinaryContents === 'function') {
+            var syncBinary = zoteroFile.getBinaryContents(file, 'b');
+            return binaryStringToBytes(
+              typeof syncBinary === 'string' ? syncBinary : String(syncBinary));
+          }
+        } catch (_error) { /* XPCOM fallback */ }
+      }
+      // XPCOM fallback: nsIFileInputStream + nsIBinaryInputStream. Works in
+      // any Gecko chrome context with no Zotero helper at all.
+      var components = null;
+      try {
+        components = (win && win.Components) ? win.Components : null;
+      } catch (_error) {
+        components = null;
+      }
+      if (components && typeof components.classes === 'object') {
+        try {
+          var xpcPath = typeof file.path === 'string' ? file.path : '';
+          if (xpcPath !== '') {
+            var localFile = components.classes['@mozilla.org/file/local;1']
+              .createInstance(components.interfaces.nsIFile);
+            localFile.initWithPath(xpcPath);
+            var fileStream = components.classes['@mozilla.org/network/file-input-stream;1']
+              .createInstance(components.interfaces.nsIFileInputStream);
+            fileStream.init(localFile, 0x01, 0o444, 0);
+            var binStream = components.classes['@mozilla.org/binaryinputstream;1']
+              .createInstance(components.interfaces.nsIBinaryInputStream);
+            binStream.setInputStream(fileStream);
+            var raw = binStream.readByteArray(binStream.available());
+            try { fileStream.close(); } catch (_error) { /* already closed */ }
+            return new Uint8Array(raw);
+          }
+        } catch (_error) { /* last resort failed */ }
       }
       throw new Error('no file-reading API available');
     }
@@ -2265,22 +2314,35 @@
     }
 
     /**
-     * Measure defensively: never throws, never resolves a non-positive size.
-     * Timeout / decode failure / missing `win.Image` all yield null → the
-     * caller skips that image and keeps the panel alive.
+     * Measure defensively: never throws.
+     *
+     * Three outcomes:
+     *  - `{width, height}`          — decoded and measured;
+     *  - `{width:0, height:0, degraded:true}` — ENVIRONMENTAL failure (no
+     *    `win.Image` constructor, decode timeout, reports no size). The file
+     *    itself may be fine; the caller accepts it without dimensions.
+     *  - `null`                     — the image was actually rejected by the
+     *    decoder (`img.onerror`): treat the bytes as corrupt and skip.
      * @param {string} dataUri
-     * @returns {Promise<{width: number, height: number}|null>}
+     * @returns {Promise<{width: number, height: number, degraded?: boolean}|null>}
      */
     async function measureImageSafe(dataUri) {
       try {
         var value = await measureImage(dataUri);
-        if (!value || typeof value !== 'object') return null;
+        if (!value || typeof value !== 'object') {
+          return { width: 0, height: 0, degraded: true };
+        }
         var width = Math.round(Number(value.width));
         var height = Math.round(Number(value.height));
-        if (!(width > 0) || !(height > 0)) return null;
+        if (!(width > 0) || !(height > 0)) {
+          return { width: 0, height: 0, degraded: true };
+        }
         return { width: width, height: height };
-      } catch (_error) {
-        return null;
+      } catch (error) {
+        // Only a decoder-rejected image is "unreadable". Everything else is
+        // a limitation of this window, not of the file.
+        if (messageOf(error).indexOf('decode failed') !== -1) return null;
+        return { width: 0, height: 0, degraded: true };
       }
     }
 
@@ -2297,6 +2359,12 @@
 
     /**
      * Validate, encode and measure one picker candidate into the draft.
+     *
+     * Dimensions are DIAGNOSTIC, not contractual: the prompt's image part
+     * carries only mediaType+data+ and the thumbnail is sized by CSS. A
+     * window that cannot decode for measurement (no win.Image constructor,
+     * data-URI decode blocked) must NOT turn a perfectly readable file into
+     * `imageDecodeFailed` — accept it at 0x0 and log why.
      * @param {object} picked - `{name, mediaType, bytes}`.
      * @returns {Promise<string|null>} localized error text, or null on success.
      */
@@ -2313,6 +2381,9 @@
         var dataUri = 'data:' + mediaType + ';base64,' + data;
         var size = await measureImageSafe(dataUri);
         if (size === null) return imageErrorText('imageDecodeFailed');
+        if (size.degraded === true) {
+          panelLog('dsh-zotero panel: image measured 0x0 (degraded); accepting without dimensions');
+        }
         draftImages.push({
           id: 'img-' + String(++imageSeq),
           mediaType: mediaType,
@@ -2324,8 +2395,11 @@
         });
         return null;
       } catch (error) {
-        panelLog('dsh-zotero panel: image intake failed: ' + messageOf(error));
-        return imageErrorText('imageDecodeFailed');
+        var detail = messageOf(error);
+        panelLog('dsh-zotero panel: image intake failed: ' + detail);
+        // Surface the underlying reason: the previous bare
+        // "图片无法读取，已跳过" hid whether the byte read or the decode failed.
+        return imageErrorText('imageDecodeFailed') + ' — ' + detail;
       }
     }
 
@@ -4069,6 +4143,13 @@
       bridgeState = value;
       updateBanner();
       updateComposerState();
+      // The chips derive `disabled` from sessionControlsReady() (bridge
+      // ready + live session). Without this repaint a bridge flap during a
+      // selectModel settlement leaves the chip disabled forever: the
+      // ready-edge control re-read is skipped when the previous read already
+      // succeeded, so nothing else would clear it.
+      renderModelChip();
+      renderPermissionChip();
       // The initial (or a failed) session.list is gated on ready; this is the
       // only place that can fire it after the socket comes up. Once
       // sessionsLoaded is true, initialize() is a no-op, so ordinary
@@ -4853,7 +4934,14 @@
     /** First model-chip click: lazy catalog load, then the grouped menu. */
     async function openModelMenu() {
       if (disposed || modelMenuOpen) return;
-      if (!sessionControlsReady() || modelSelecting) return;
+      if (modelSelecting) return; // transient; the in-flight click owns it
+      if (!sessionControlsReady()) {
+        // Previously a silent return: the chip looked dead. Say why.
+        panelLog('dsh-zotero panel: model menu blocked (state=' + bridgeState
+          + ', session=' + (currentSessionId === null ? 'null' : currentSessionId) + ')');
+        setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+        return;
+      }
       closePermissionMenu();
       modelMenuOpen = true;
       if (modelChipEl) {
@@ -4877,7 +4965,10 @@
     /** First permission-chip click: lazy catalog + writability, then rows. */
     async function openPermissionMenu() {
       if (disposed || permissionMenuOpen) return;
-      if (!permissionVisible || !sessionControlsReady()) return;
+      if (!permissionVisible || !sessionControlsReady()) {
+        setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+        return;
+      }
       closeModelMenu();
       permissionMenuOpen = true;
       if (permissionChipEl) {
@@ -5197,13 +5288,23 @@
       // session, provisional session, or a write in flight) is inert even
       // under a host that force-dispatches the event.
       var modelChipHandler = function () {
-        if (!modelChipEl || modelChipEl.disabled) return;
+        if (!modelChipEl) return;
+        if (modelChipEl.disabled) {
+          // A disabled chip used to swallow the click silently — the user
+          // saw a control that "did nothing". Explain instead.
+          setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+          return;
+        }
         if (modelMenuOpen) closeModelMenu();
         else void openModelMenu();
       };
       listen(modelChipEl, 'click', modelChipHandler);
       var permissionChipHandler = function () {
-        if (!permissionChipEl || permissionChipEl.disabled) return;
+        if (!permissionChipEl) return;
+        if (permissionChipEl.disabled) {
+          setStatus(stringFrom('controlsNotReady', 'The session is not ready yet'));
+          return;
+        }
         if (permissionMenuOpen) closePermissionMenu();
         else void openPermissionMenu();
       };

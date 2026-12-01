@@ -2572,9 +2572,23 @@ test('a decoder that never settles is rescued by the decode timeout', async () =
   fireTimer(f, 5000);
   await flush();
 
-  assert.equal(draftChips(f).length, 0);
-  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
+  // A timeout is an ENVIRONMENTAL failure (this window could not decode in
+  // time), not proof the file is corrupt: accept at 0x0 rather than
+  // discarding a file the model may well be able to read.
+  assert.equal(draftChips(f).length, 1, 'accepted without dimensions');
+  assert.ok(f.logs.some((line) => line.includes('degraded')),
+    'the degraded acceptance is logged');
   assert.equal(liveTimers(f, 5000).length, 0, 'the fired timeout is gone');
+});
+
+test('an environmental measure failure still accepts the image at 0x0', async () => {
+  const f = setup({ measureImage: async () => ({ width: 0, height: 0 }) });
+  await f.ui.render();
+
+  await stageImages(f, [makeImageCandidate({ name: 'figure.png' })]);
+
+  assert.equal(draftChips(f).length, 1, 'kept despite unmeasurable size');
+  assert.ok(f.logs.some((line) => line.includes('degraded')));
 });
 
 test('a picker that rejects reports imageDecodeFailed and keeps the panel alive', async () => {
@@ -2998,6 +3012,37 @@ test('a not-ready bridge disables the model chip instead of issuing rpcs', async
   assert.equal(controlLabel(els.modelChip), '选择模型');
   assert.equal(callsWith(f, 'session.projections').length, 0);
   assert.equal(callsWith(f, 'session.list').length, 0, 'init still waits for ready');
+});
+
+test('clicking a disabled model chip explains itself instead of doing nothing', async () => {
+  const f = setup({ state: 'connecting', script: controlsScript({}) });
+  await f.ui.render();
+  await flush();
+
+  f.ui.getElements().modelChip.dispatch('click');
+  await flush();
+
+  assert.ok(panelText(f.container).includes(f.strings.controlsNotReady),
+    'the dead-click complaint gets a visible reason');
+});
+
+test('a bridge flap repaints the model chip instead of leaving it disabled', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({}),
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  assert.equal(els.modelChip.disabled, false, 'enabled while ready');
+
+  f.bridgeClient.emitState('connecting');
+  await flush();
+  assert.equal(els.modelChip.disabled, true, 'disabled while disconnected');
+
+  f.bridgeClient.emitState('ready');
+  await flush();
+  assert.equal(els.modelChip.disabled, false, 're-enabled on the ready edge');
 });
 
 test('a provisional session keeps the model chip disabled and issues no projections read', async () => {
