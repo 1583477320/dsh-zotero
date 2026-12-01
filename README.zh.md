@@ -129,6 +129,9 @@ Zotero 主窗口**最右侧**有一个可停靠的聊天侧栏，边读文献边
 | 视觉（dsh 同款） | 配色、字体与圆角直接取自 dsh-browser 侧栏：画布 `#f4f6fa`、强调蓝 `#4d6bfe`、Segoe/PingFang 字体栈、用户气泡 `#e9eeff`（15/15/5/15 圆角）、输入区为 17px 圆角白盒。**小鲸鱼出现在三处**：面板头部（标题左侧 19px）、每条助手回复左侧的 27px 圆角头像（CSS `::before` 绘制，流式无需动 DOM）、空状态中央 58px 大 logo（`chrome://dsh-zotero/deepseek-256.png`，随 XPI 打包）。系统暗色模式下只替换设计令牌，组件规则单一来源 |
 | 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、`>` 引用块、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
 | 审批卡片 | `question/requested` 事件渲染选项卡片，点击经 `respond` 回传受理 / 取消。无法识别的 `approval/*` 事件**不伪造应答**，提示「请在 DSH 网页界面中处理此审批」 |
+| 图片附件 | 输入框右侧的**图片图标按钮** → XUL 文件选择框（仅图片）。校验：png/jpeg/webp/gif、单张 ≤8MB、每条 ≤4 张、总计 ≤24MB；选中后渲染可 × 移除的缩略 chip（`data:` 图，无需协议注册）。发送时组装为 `content = [text, …image]`（文字恒在前，**纯图消息也允许**）；用户气泡与转录/会话恢复都渲染缩略图——若宿主未持久化 image `data` 则优雅降级为纯文字。上限或解码失败给独立状态提示，不崩 |
+| 模型选择 | 输入框右侧 **模型 chip**（`模型名 · 推理档位`；无 → 「选择模型」）。首次点击懒加载 `session.modelCatalog`，按 provider 分组渲染菜单，模型下挂推理档位子行（适配器默认档高亮）。选中发 `session.selectModel`；当前值来自 `session.projections`（`modelSelection.next` → `lastUsed` → 目录 `default`），与权限共用同一次投影读取；目录/投影不可达各给独立降级文案 |
+| 权限控制件 | 输入框右侧 **权限 chip** 显示**当前会话**权限（只读 / 工作区写入 / 完全访问 / 自动 / 自定义）。`session.projections` 不带 `permissions` 键时**整个控件隐藏**（官方语义）。⚠️ **rc.1 没有"当前会话权限"的 setter**——菜单只能修改**新会话默认值**（`settings.describe` 零参取 revision → `settings.mutate`），菜单脚注、成功提示与 chip 副标签都会明示「当前会话不变」；describe 不可达或宿主不可写时菜单降级为只读 ＋ tooltip。`auto`/`custom` 仅展示不可选 |
 | 输入框 | Enter 发送、Shift+Enter 换行；仅在桥状态 `ready` 时可用。生成中按钮变「停止」→ `session.cancel` |
 
 **连接时序**：侧栏渲染后**等待桥状态 `ready` 才发出首个 `session.list`**（0.3.6 修复：此前在 WebSocket 打开前发送会被拒绝并 30 秒超时，会话栏永远为空）。断线时顶部显示「连接已断开，正在重连…」，已输入的文字不丢失；重连成功后若初始化尚未完成会自动补发。
@@ -188,6 +191,9 @@ DSH bundle 配置（`dsh.profile.bundles` 中 `dsh-zotero-bridge` 的 `config`�
 | 侧栏被阅读器信息面板盖住 | 应为 0.3.3+ 已修复（面板 `z-index: 100`）。确认 `extensions.json` 中 XPI 版本 ≥ 0.3.3 并重装 |
 | `zotero_get_reader_text mode:page` 报 `getTextContent is not a function` | 跨隔间包装问题，0.3.6 起在每一跳解包 PDF.js 对象。升级并重装 XPI |
 | 截图里看不到面板，但 `elementFromPoint` 说它在 | PrintWindow 返回缓存帧（见上方警告），以文档内探针或屏幕为准 |
+| 模型 chip 显示「模型目录不可用」/ 菜单空 | `session.modelCatalog` 不可达或 `groups` 为空。确认桥已 `ready`（菜单状态「已连接」）；宿主未配置可用模型时属预期，需先在 DSH 设置里配置 provider |
+| 图标按钮点了没反应 / 提示添加图片不可用 | 需要 `nsIFilePicker`：确认在真实主窗口上下文（`document.defaultView`）且 `Components`/`IOUtils` 可用；测试环境注入 `pickImages` 缝。选图后若一直转圈，检查是否触发单张/总量上限或解码失败提示 |
+| 权限菜单全是灰的 / 提示不支持切换 | **预期**：rc.1 无当前会话权限 setter，且 `settings.describe` 不可达或宿主 `writable:false` 时按设计只读。菜单脚注会说明只能改新会话默认值 |
 
 ## 开发
 
