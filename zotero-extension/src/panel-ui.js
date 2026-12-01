@@ -1200,10 +1200,17 @@
     // -- composer (rounded dsh box) -----------------------------------------
     '.dsh-ui-composer {',
     '  margin: 6px 10px 10px 10px;',
-    '  padding: 6px 6px 6px 10px; align-items: flex-end;',
+    '  padding: 6px 6px 6px 6px;',
     '  background-color: var(--surface);',
     '  border: 1px solid var(--line-strong); border-radius: 17px;',
     '  box-shadow: var(--shadow);',
+    '}',
+    // Controls row UNDER the textarea, inside the rounded box (dsh-browser
+    // original). pack="end" in the DOM right-aligns it; this rule only
+    // separates it from the textarea and keeps it inside the padding.
+    '.dsh-ui-composer-controls {',
+    '  padding: 4px 4px 2px 6px; align-items: center;',
+    '  border-top: 1px solid var(--line); margin-top: 4px;',
     '}',
     '.dsh-ui-input {',
     '  -moz-box-flex: 1; flex: 1 1 auto; min-height: 44px; max-height: 140px;',
@@ -1786,6 +1793,8 @@
     /** pending-quote card, collapsed while no selection is attached */
     var quoteBarEl = null;
     var composerEl = null;
+    /** controls row beneath the textarea: model, permission, image, send */
+    var composerControlsEl = null;
     var inputEl = null;
     /** draft-image chip bar (collapsed while the draft is empty) */
     var imageBarEl = null;
@@ -5026,20 +5035,19 @@
       imageBarEl = xulNode('vbox', 'dsh-ui-image-bar');
       imageBarEl.setAttribute('collapsed', 'true');
 
-      // 4. Composer: textarea + 添加图片 + 发送/停止. The textarea holds only
-      // the user's own words; a reader quote lives in the card above it, and
-      // staged images live as chips in the bar above that.
-      composerEl = xulNode('hbox', 'dsh-ui-composer');
-      composerEl.setAttribute('align', 'end');
+      // 4. Composer: dsh-browser's vertical rounded box — textarea on top,
+      // a controls row underneath (model, permission, image, send). The
+      // textarea holds only the user's own words; a reader quote lives in
+      // the card above the box, staged images in the bar above that.
+      composerEl = xulNode('vbox', 'dsh-ui-composer');
+      composerEl.setAttribute('orient', 'vertical');
       inputEl = htmlNode('textarea', 'dsh-ui-input');
       inputEl.setAttribute('rows', '3');
       inputEl.setAttribute('placeholder',
         stringFrom('composerPlaceholder', 'Type a message…'));
       inputEl.style.flex = '1 1 auto';
-      // R3/R4 session controls: each chip sits in the composer row to the
-      // LEFT of the icon buttons (bottom-aligned with the textarea, the same
-      // seam dsh-browser uses for its composer footer) and owns an
-      // absolutely-positioned popup that hangs above the composer.
+      // R3/R4 session controls: each chip owns an absolutely-positioned popup
+      // that hangs above the controls row (dsh-browser's composer footer).
       modelControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-model-wrap');
       modelChipEl = htmlNode('button', 'dsh-ui-model');
       modelMenuEl = htmlNode('div', 'dsh-ui-control-menu');
@@ -5078,11 +5086,17 @@
       imageButtonEl.setAttribute('title', stringFrom('addImage', 'Add image'));
       imageButtonEl.textContent = '';
       sendEl = button('dsh-ui-send', 'send', 'Send');
+      // Controls row BELOW the textarea, inside the same rounded box — the
+      // dsh-browser original layout the user asked to match.
+      composerControlsEl = xulNode('hbox', 'dsh-ui-composer-controls');
+      composerControlsEl.setAttribute('align', 'center');
+      composerControlsEl.setAttribute('pack', 'end');
+      composerControlsEl.appendChild(modelControlEl);
+      composerControlsEl.appendChild(permissionControlEl);
+      composerControlsEl.appendChild(imageButtonEl);
+      composerControlsEl.appendChild(sendEl);
       composerEl.appendChild(inputEl);
-      composerEl.appendChild(modelControlEl);
-      composerEl.appendChild(permissionControlEl);
-      composerEl.appendChild(imageButtonEl);
-      composerEl.appendChild(sendEl);
+      composerEl.appendChild(composerControlsEl);
 
       rootEl.appendChild(sessionBar);
       rootEl.appendChild(messagesEl);
@@ -5255,6 +5269,7 @@
         quoteBar: quoteBarEl,
         imageBar: imageBarEl,
         composer: composerEl,
+        composerControls: composerControlsEl,
         input: inputEl,
         imageButton: imageButtonEl,
         send: sendEl,

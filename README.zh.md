@@ -129,9 +129,9 @@ Zotero 主窗口**最右侧**有一个可停靠的聊天侧栏，边读文献边
 | 视觉（dsh 同款） | 配色、字体与圆角直接取自 dsh-browser 侧栏：画布 `#f4f6fa`、强调蓝 `#4d6bfe`、Segoe/PingFang 字体栈、用户气泡 `#e9eeff`（15/15/5/15 圆角）、输入区为 17px 圆角白盒。**小鲸鱼出现在三处**：面板头部（标题左侧 19px）、每条助手回复左侧的 27px 圆角头像（CSS `::before` 绘制，流式无需动 DOM）、空状态中央 58px 大 logo（`chrome://dsh-zotero/deepseek-256.png`，随 XPI 打包）。系统暗色模式下只替换设计令牌，组件规则单一来源 |
 | 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、`>` 引用块、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
 | 审批卡片 | `question/requested` 事件渲染选项卡片，点击经 `respond` 回传受理 / 取消。无法识别的 `approval/*` 事件**不伪造应答**，提示「请在 DSH 网页界面中处理此审批」 |
-| 图片附件 | 输入框右侧的**图片图标按钮** → XUL 文件选择框（仅图片）。校验：png/jpeg/webp/gif、单张 ≤8MB、每条 ≤4 张、总计 ≤24MB；选中后渲染可 × 移除的缩略 chip（`data:` 图，无需协议注册）。发送时组装为 `content = [text, …image]`（文字恒在前，**纯图消息也允许**）；用户气泡与转录/会话恢复都渲染缩略图——若宿主未持久化 image `data` 则优雅降级为纯文字。上限或解码失败给独立状态提示，不崩 |
-| 模型选择 | 输入框右侧 **模型 chip**（`模型名 · 推理档位`；无 → 「选择模型」）。首次点击懒加载 `session.modelCatalog`，按 provider 分组渲染菜单，模型下挂推理档位子行（适配器默认档高亮）。选中发 `session.selectModel`；当前值来自 `session.projections`（`modelSelection.next` → `lastUsed` → 目录 `default`），与权限共用同一次投影读取；目录/投影不可达各给独立降级文案 |
-| 权限控制件 | 输入框右侧 **权限 chip** 显示**当前会话**权限（只读 / 工作区写入 / 完全访问 / 自动 / 自定义）。`session.projections` 不带 `permissions` 键时**整个控件隐藏**（官方语义）。⚠️ **rc.1 没有"当前会话权限"的 setter**——菜单只能修改**新会话默认值**（`settings.describe` 零参取 revision → `settings.mutate`），菜单脚注、成功提示与 chip 副标签都会明示「当前会话不变」；describe 不可达或宿主不可写时菜单降级为只读 ＋ tooltip。`auto`/`custom` 仅展示不可选 |
+| 图片附件 | 输入框下方控件行里的**图片图标按钮** → XUL 文件选择框（仅图片）。校验：png/jpeg/webp/gif、单张 ≤8MB、每条 ≤4 张、总计 ≤24MB；选中后渲染可 × 移除的缩略 chip（`data:` 图，无需协议注册）。发送时组装为 `content = [text, …image]`（文字恒在前，**纯图消息也允许**）；用户气泡与转录/会话恢复都渲染缩略图——若宿主未持久化 image `data` 则优雅降级为纯文字。上限或解码失败给独立状态提示，不崩 |
+| 模型选择 | 输入框下方控件行的**模型 chip**（`模型名 · 推理档位`；无 → 「选择模型」）。首次点击懒加载 `session.modelCatalog`，按 provider 分组渲染菜单，模型下挂推理档位子行（适配器默认档高亮）。选中发 `session.selectModel`；当前值来自 `session.projections`（`modelSelection.next` → `lastUsed` → 目录 `default`），与权限共用同一次投影读取；目录/投影不可达各给独立降级文案 |
+| 权限控制件 | 输入框下方控件行的**权限 chip** 显示**当前会话**权限（只读 / 工作区写入 / 完全访问 / 自动 / 自定义）。`session.projections` 不带 `permissions` 键时**整个控件隐藏**（官方语义）。⚠️ **rc.1 没有"当前会话权限"的 setter**——菜单只能修改**新会话默认值**（`settings.describe` 零参取 revision → `settings.mutate`），菜单脚注、成功提示与 chip 副标签都会明示「当前会话不变」；describe 不可达或宿主不可写时菜单降级为只读 ＋ tooltip。`auto`/`custom` 仅展示不可选 |
 | 输入框 | Enter 发送、Shift+Enter 换行；仅在桥状态 `ready` 时可用。生成中按钮变「停止」→ `session.cancel` |
 
 **连接时序**：侧栏渲染后**等待桥状态 `ready` 才发出首个 `session.list`**（0.3.6 修复：此前在 WebSocket 打开前发送会被拒绝并 30 秒超时，会话栏永远为空）。断线时顶部显示「连接已断开，正在重连…」，已输入的文字不丢失；重连成功后若初始化尚未完成会自动补发。

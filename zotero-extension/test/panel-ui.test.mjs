@@ -2215,15 +2215,17 @@ test('the composer gains an icon-only 添加图片 button and a collapsed chip b
   assert.equal(els.imageButton.getAttribute('aria-label'), '添加图片');
   assert.equal(els.imageButton.getAttribute('title'), '添加图片');
   assert.equal(els.imageButton.textContent, '', 'icon-only: no text label');
-  assert.equal(els.imageButton.parentNode, els.composer);
-  // Composer order: input, model chip, permission chip, image button, send.
-  // The two session-control anchors sit left of the icon buttons; the image
-  // button and send button keep their R2 order relative to each other.
+  assert.equal(els.imageButton.parentNode, els.composerControls,
+    'controls sit BELOW the textarea in their own row (dsh-browser layout)');
+  // Composer box: textarea on top, controls row underneath.
   assert.equal(els.composer.children[0], els.input);
-  assert.equal(els.composer.children[1], els.modelControl);
-  assert.equal(els.composer.children[2], els.permissionControl);
-  assert.equal(els.composer.children[3], els.imageButton);
-  assert.equal(els.composer.children[4], els.send);
+  assert.equal(els.composer.children[1], els.composerControls);
+  assert.equal(els.composerControls.parentNode, els.composer);
+  // Controls row order: model, permission, image, send.
+  assert.equal(els.composerControls.children[0], els.modelControl);
+  assert.equal(els.composerControls.children[1], els.permissionControl);
+  assert.equal(els.composerControls.children[2], els.imageButton);
+  assert.equal(els.composerControls.children[3], els.send);
 
   assert.ok(els.imageBar, 'chip bar exists');
   assert.equal(els.imageBar.getAttribute('collapsed'), 'true', 'bar starts collapsed');
