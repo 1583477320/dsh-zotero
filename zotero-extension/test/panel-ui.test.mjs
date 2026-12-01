@@ -951,6 +951,36 @@ test('a long selection is truncated and marked on the card', async () => {
   assert.equal(els.input.value, '');
 });
 
+test('the card shows a compressed preview while the sent message carries the FULL quote', async () => {
+  const f = setup();
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  const full = 'This is a long highlighted passage. '.repeat(20).trim();
+  assert.ok(full.length > 400);
+  f.contextCollector.selection = full;
+  await fireSelectionPoll(f);
+
+  const attached = pendingQuoteCard(f);
+  assert.ok(attached.quote.length <= 121,
+    `preview must stay compressed (${attached.quote.length} chars)`);
+  assert.ok(attached.quote.endsWith('…'), 'the cut is visible');
+  assert.ok(!attached.quote.includes('  '), 'layout line breaks collapse to one line');
+
+  // Sending still delivers the complete passage to the model.
+  els.input.value = 'summarise it';
+  els.send.dispatch('command');
+  await flush();
+  const sent = callsWith(f, 'session.prompt')[0].payload.content[0].text;
+  assert.ok(sent.includes(full), 'the FULL quote travels despite the short preview');
+
+  // The transcript card is compressed too, and the tooltip keeps the full text.
+  const transcriptCard = oneByClass(els.messages, 'dsh-ui-quote-card');
+  const quoteEl = oneByClass(transcriptCard, 'dsh-ui-quote-text');
+  assert.ok(quoteEl.textContent.length <= 121);
+  assert.equal(quoteEl.getAttribute('title'), full, 'full text is one hover away');
+});
+
 test('a missing or throwing reader never crashes the poll', async () => {
   const f = setup();
   await f.ui.render();

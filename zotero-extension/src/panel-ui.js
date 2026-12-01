@@ -696,7 +696,9 @@
     '.dsh-ui-quote-text {',
     '  margin: 0 0 6px 0; padding: 4px 8px;',
     '  border-left: 3px solid #b8b8c0;',
-    '  max-height: 160px; overflow-y: auto;',
+    // A compressed preview (quotePreview) fits in ~3 lines; clip anything
+    // that still wraps long rather than growing the card or scrolling.
+    '  max-height: 58px; overflow: hidden;',
     '  font-size: 11px; color: #444448;',
     '  white-space: pre-wrap; overflow-wrap: break-word;',
     '}',
@@ -846,8 +848,30 @@
    * enormous. The cut is recorded so the card can say （已截断）.
    */
   var MAX_QUOTE_CHARS = 1500;
+  /**
+   * Longest quote PREVIEW rendered on a card. Display is compressed to keep
+   * the composer compact; the full (up-to-MAX_QUOTE_CHARS) text still travels
+   * inside the nonce-fenced block on send.
+   */
+  var QUOTE_PREVIEW_CHARS = 120;
   /** Opening marker of a quoted-reader-text block in a stored message. */
   var QUOTE_HEADER = '[quoted reader text nonce="';
+
+  /**
+   * One-line compressed preview of a quote for the card.
+   *
+   * Whitespace (including the PDF's layout line breaks) collapses to single
+   * spaces, so a long highlight reads as a compact snippet with an ellipsis
+   * rather than filling the panel. Never mutates what is sent.
+   * @param {string} quote - full quote text.
+   * @returns {string} at most {@link QUOTE_PREVIEW_CHARS} + an ellipsis.
+   */
+  function quotePreview(quote) {
+    var source = typeof quote === 'string' ? quote : String(quote == null ? '' : quote);
+    var flat = source.replace(/\s+/g, ' ').trim();
+    if (flat.length <= QUOTE_PREVIEW_CHARS) return flat;
+    return flat.slice(0, QUOTE_PREVIEW_CHARS).replace(/\s+$/, '') + '…';
+  }
 
   /** Truncate a selection for the quote card / composed message. */
   function truncateQuote(text) {
@@ -1601,12 +1625,14 @@
 
       var quoteEl = htmlElement(document, 'blockquote');
       addClass(quoteEl, 'dsh-ui-quote-text');
-      var shown = selection && typeof selection.quote === 'string' ? selection.quote : '';
-      quoteEl.textContent = shown
+      var full = selection && typeof selection.quote === 'string' ? selection.quote : '';
+      // Display is a compressed preview; the FULL text is what travels in the
+      // fenced block on send and what the tooltip offers.
+      quoteEl.textContent = quotePreview(full)
         + (selection && selection.truncated === true
           ? ' ' + stringFrom('selectionTruncated', '（已截断）')
           : '');
-      try { quoteEl.setAttribute('title', shown); } catch (_error) { /* cosmetic */ }
+      try { quoteEl.setAttribute('title', full); } catch (_error) { /* cosmetic */ }
       card.appendChild(quoteEl);
 
       var meta = xulNode('hbox', 'dsh-ui-quote-meta');
@@ -3039,6 +3065,7 @@
     composeSelectionMessage: composeSelectionMessage,
     splitSelectionMessage: splitSelectionMessage,
     truncateQuote: truncateQuote,
+    quotePreview: quotePreview,
     stringsForLocale: stringsForLocale,
     STRINGS: STRINGS,
     // exposed for tests and diagnostics; not part of the bootstrap contract
