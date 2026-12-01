@@ -160,8 +160,20 @@ export const PANEL_RPC_METHODS = [
   'session.history',
   // Read the current lifecycle state of a session.
   'session.state',
+  // Read the provider/model catalog and the default selection.
+  'session.modelCatalog',
+  // Select the provider/model (and optional reasoning effort) for a session.
+  'session.selectModel',
+  // Read a session's projections (model selection, permissions, ...).
+  'session.projections',
   // Hand Zotero context (selection or reader text) to the next prompt.
   'context.share',
+  // List the permission presets usable as the new-session default.
+  'permissionPresets.catalog',
+  // Describe the `permission` settings namespace (revision + value).
+  'settings.describe',
+  // Mutate the `permission` settings namespace (new-session default only).
+  'settings.mutate',
   // Return the host webapp URL the panel can link to.
   'web.advertisedUrl',
 ] as const

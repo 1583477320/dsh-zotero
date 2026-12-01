@@ -24,7 +24,7 @@ asar 可用 Node 原始字节解析：`u32@12` = JSON 头长度，头在偏移 1
 | `session.selectModel` | session | selectModel | `{request:{sessionId,provider,model,reasoningEffort?}}` | `{selected:{provider,model,reasoningEffort?}}` |
 | `session.projections` | session | projections | `{request:{sessionId}}` | projections 映射；含 `modelSelection:{lastUsed,next}`、`permissions:{currentValue}` |
 | `permissionPresets.catalog` | permissionPresets | catalog | `{}`（零参） | `{options:[{value,name,description?}],defaultOptions:[...],defaultPreset}` |
-| `settings.describe` | settings | describe | `{request:{ns}}`（**参数名执行时以远端描述符为准**，预期 `ns`） | `{revision:number,value:{defaultPreset?}}` |
+| `settings.describe` | settings | describe | `{}`（**零参**，一次返回全部命名空间；revision 从 `namespaces[]` 按 `ns==='permission'` 取） | `{writable,hasDocument,namespaces:[{ns,schema,value,applies:'live',secrets,revision,...}]}` |
 | `settings.mutate` | settings | mutate | `{ns:'permission', ops:[{op:'set',path:['defaultPreset'],value}], expectedRevision:number}` | 新的 describe 视图 |
 
 - 权限命名空间常量：`PERMISSION_SETTINGS_NS = "permission"`。

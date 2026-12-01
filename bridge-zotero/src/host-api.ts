@@ -652,6 +652,30 @@ function invokeTarget(call: HostRpcCall): InvokeTarget | { readonly error: HostR
         method: 'prompt',
         args: { request: { requestId: call.rpcId, ...call.payload } },
       }
+    case 'session.modelCatalog':
+      // @Remote('modelCatalog') modelCatalog(signal?) — zero parameters, so
+      // args is a real {} object; assertExactArguments validates by key name.
+      return { namespace: 'session', method: 'modelCatalog', args: {} }
+    case 'session.selectModel':
+      // @Remote('selectModel') selectModel(request: SelectModelRequest, signal?)
+      return { namespace: 'session', method: 'selectModel', args: { request: call.payload } }
+    case 'session.projections':
+      // @Remote('projections') projections(request: SessionProjectionsRequest, signal?)
+      return { namespace: 'session', method: 'projections', args: { request: call.payload } }
+    case 'permissionPresets.catalog':
+      // @Remote('catalog') catalog(signal?) — zero parameters, so args is {}.
+      return { namespace: 'permissionPresets', method: 'catalog', args: {} }
+    case 'settings.describe':
+      // @Remote('describe') describe(signal?) — ZERO parameters. It returns
+      // every registered namespace at once ({writable, hasDocument,
+      // namespaces:[{ns, value, revision, ...}]}), so the permission revision
+      // is read client-side from namespaces[].ns === 'permission'. Verified
+      // against dsh-api-settings-controller's remote descriptor: parameters:[].
+      return { namespace: 'settings', method: 'describe', args: {} }
+    case 'settings.mutate':
+      // @Remote('mutate') mutate({ns, ops, expectedRevision}, signal?) — the
+      // panel payload IS the Remote's args object, not a `{request}` wrapper.
+      return { namespace: 'settings', method: 'mutate', args: call.payload }
     default:
       return {
         error: {

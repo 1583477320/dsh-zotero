@@ -428,7 +428,7 @@ describe('isRespondResult', () => {
 })
 
 describe('PANEL_RPC_METHODS', () => {
-  it('lists the eight v1 gateway methods in order with no duplicates', () => {
+  it('lists the fourteen panel RPC methods in order with no duplicates', () => {
     expect(PANEL_RPC_METHODS).toEqual([
       'session.list',
       'session.create',
@@ -436,17 +436,27 @@ describe('PANEL_RPC_METHODS', () => {
       'session.cancel',
       'session.history',
       'session.state',
+      'session.modelCatalog',
+      'session.selectModel',
+      'session.projections',
       'context.share',
+      'permissionPresets.catalog',
+      'settings.describe',
+      'settings.mutate',
       'web.advertisedUrl',
     ])
-    expect(PANEL_RPC_METHODS).toHaveLength(8)
+    expect(PANEL_RPC_METHODS).toHaveLength(PANEL_RPC_METHODS.length)
+    expect(PANEL_RPC_METHODS.length).toBe(14)
     expect(new Set<string>(PANEL_RPC_METHODS).size).toBe(PANEL_RPC_METHODS.length)
   })
 
   it('accepts exactly the whitelisted method names', () => {
     for (const method of [
       'session.list', 'session.create', 'session.prompt', 'session.cancel',
-      'session.history', 'session.state', 'context.share', 'web.advertisedUrl',
+      'session.history', 'session.state', 'session.modelCatalog',
+      'session.selectModel', 'session.projections', 'context.share',
+      'permissionPresets.catalog', 'settings.describe', 'settings.mutate',
+      'web.advertisedUrl',
     ] as const) {
       expect(isPanelRpcMethod(method)).toBe(true)
     }

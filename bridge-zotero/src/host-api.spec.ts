@@ -553,7 +553,7 @@ describe('call', () => {
     })
   })
 
-  it('maps every invoke-routed whitelist method to the exact rc.1 target (Step-2 probe)', async () => {
+  it('maps the original six panel calls to the exact rc.1 target (Step-2 probe)', async () => {
     // PROBE: record the REAL requests the implementation produces. The
     // expected table below is cross-checked against the authoritative
     // dsh-browser `remote-host-api.ts` invokeTarget (L920-941); if these two
@@ -645,7 +645,17 @@ describe('call', () => {
       'session.cancel': { sessionId: 's1' },
       'session.history': { sessionId: 's1', beforeSeq: 0 },
       'session.state': { sessionId: 's1' },
+      'session.modelCatalog': {},
+      'session.selectModel': { sessionId: 's1', provider: 'ds', model: 'deepseek-chat' },
+      'session.projections': { sessionId: 's1' },
       'context.share': { text: 'x' },
+      'permissionPresets.catalog': {},
+      'settings.describe': { ns: 'permission' },
+      'settings.mutate': {
+        ns: 'permission',
+        ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
+        expectedRevision: 4,
+      },
       'web.advertisedUrl': {},
     }
 
@@ -659,8 +669,8 @@ describe('call', () => {
       }
     }
 
-    // Six whitelist members reach a Remote; the other two degrade without a
-    // dispatch (the flat contract invoked all eight).
+    // Twelve whitelist members reach a Remote; the other two degrade without
+    // a dispatch (context.share is local, web.advertisedUrl has no Remote).
     expect(requests).toHaveLength(PANEL_RPC_METHODS.length - 2)
     expect(requests.map(({ namespace, method }) => `${namespace}/${method}`)).toEqual([
       'session/list',
@@ -669,11 +679,93 @@ describe('call', () => {
       'session/cancel',
       'session/events',
       'session/state',
+      'session/modelCatalog',
+      'session/selectModel',
+      'session/projections',
+      'permissionPresets/catalog',
+      'settings/describe',
+      'settings/mutate',
     ])
     for (const request of requests) {
       expect(request.peer).toBe(connection.peer)
       expect(request.signal).toBe(SIGNAL)
     }
+  })
+
+  it('maps the six rc.1 control methods to their exact gateway target', async () => {
+    const requests: GatewayInvokeRequest[] = []
+    const double = fakeGateway(async (request) => {
+      requests.push(request)
+      return 'ok'
+    })
+    const connection = fakeConnection()
+    const api = createHostApi({ gateway: double.gateway, connection: connection.connection })
+
+    const calls: HostRpcCall[] = [
+      panelCall('session.modelCatalog', {}),
+      panelCall('session.selectModel', { sessionId: 's1', provider: 'ds', model: 'deepseek-chat' }),
+      panelCall('session.projections', { sessionId: 's1' }),
+      panelCall('permissionPresets.catalog', {}),
+      panelCall('settings.describe', { ns: 'permission' }),
+      panelCall('settings.mutate', {
+        ns: 'permission',
+        ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
+        expectedRevision: 7,
+      }),
+    ]
+    for (const call of calls) {
+      await expect(api.call(call)).resolves.toEqual({ ok: true, value: 'ok' })
+    }
+
+    expect(requests.map(({ namespace, method, args }) => ({ namespace, method, args }))).toEqual([
+      // Zero-parameter Remote: args must be a real object (the gateway's
+      // assertExactArguments validates by key name), never undefined.
+      { namespace: 'session', method: 'modelCatalog', args: {} },
+      // @Remote('selectModel') selectModel(request, signal?)
+      {
+        namespace: 'session',
+        method: 'selectModel',
+        args: { request: { sessionId: 's1', provider: 'ds', model: 'deepseek-chat' } },
+      },
+      // @Remote('projections') projections(request, signal?)
+      { namespace: 'session', method: 'projections', args: { request: { sessionId: 's1' } } },
+      // Zero-parameter Remote: args must be a real object, never undefined.
+      { namespace: 'permissionPresets', method: 'catalog', args: {} },
+      // Zero-parameter Remote: describe() returns EVERY namespace at once,
+      // so the panel's `{ns}` payload is intentionally ignored — the client
+      // picks namespaces[] entry with ns === 'permission' for its revision.
+      { namespace: 'settings', method: 'describe', args: {} },
+      // settings.mutate's payload IS the args object.
+      {
+        namespace: 'settings',
+        method: 'mutate',
+        args: {
+          ns: 'permission',
+          ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
+          expectedRevision: 7,
+        },
+      },
+    ])
+    expect(requests).toHaveLength(6)
+    // The three zero-parameter calls must never degrade to args: undefined.
+    expect(requests[0]?.args).toEqual({})
+    expect(requests[0]?.args).not.toBeUndefined()
+    expect(requests[3]?.args).toEqual({})
+    expect(requests[3]?.args).not.toBeUndefined()
+    expect(requests[4]?.args).toEqual({})
+    expect(requests[4]?.args).not.toBeUndefined()
+  })
+
+  it('keeps session.list on _request while session.selectModel uses request', async () => {
+    const { api, invoke } = callHarness(async () => 'ok')
+
+    await api.call(panelCall('session.list', { limit: 1 }))
+    await api.call(panelCall('session.selectModel', { sessionId: 's1', provider: 'ds', model: 'm' }))
+
+    expect(invoke.mock.calls.map(([request]) => request.args)).toEqual([
+      { _request: { limit: 1 } },
+      { request: { sessionId: 's1', provider: 'ds', model: 'm' } },
+    ])
   })
 
   it('injects the panel rpcId as the required session.prompt requestId', async () => {
