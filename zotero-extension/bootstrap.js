@@ -423,6 +423,15 @@ async function startPrivateDsh() {
       } catch (bundleError) {
         log('private-dsh: bridge bundle install failed: ' + messageOf(bundleError));
       }
+      // The desktop home is the source of truth for API keys. Seeding copies
+      // it once; this mirrors the official DeepSeek key on every start so a
+      // rotated key reaches the panel. Only this ref is touched — OAuth records
+      // and keys entered in the private web Models page stay per-home.
+      try {
+        syncDeepSeekKey(paths.desktopHome, paths.homeDir);
+      } catch (keyError) {
+        log('private-dsh: deepseek key sync failed: ' + messageOf(keyError));
+      }
       // The supervisor points the child's TEMP at <home>/tmp and its workdir
       // at <home>/workspace (session cwd, shown as 当前工作目录). Both must
       // exist before spawn — CreateProcess fails on a missing working dir.
@@ -1623,6 +1632,36 @@ function unmountPanelShellForWindow(win) {
   }
 }
 
+
+/**
+ * Mirror the official DeepSeek API key from the desktop home into the private
+ * home. `.credentials.yaml` seeding happens once; without this a rotated key
+ * would only reach the panel after a full re-seed, and the old (dead) key
+ * made `deepseek-official` fail every turn.
+ *
+ * Only the `DEEPSEEK_API_KEY` ref is touched. OAuth records and any keys the
+ * user entered through the private web Models page are left alone.
+ *
+ * @param {string} desktopHome - `<harness home>` holding the source file.
+ * @param {string} homeDir - the private home to receive the mirror.
+ * @returns {void}
+ */
+function syncDeepSeekKey(desktopHome, homeDir) {
+  var source = Zotero.File.getContents(desktopHome + '\\.credentials.yaml');
+  var hit = /^  DEEPSEEK_API_KEY: (\S+)$/m.exec(source);
+  if (!hit) return;
+  var path = homeDir + '\\.credentials.yaml';
+  var target = Zotero.File.getContents(path);
+  if (/^  DEEPSEEK_API_KEY: \S+$/m.test(target)) {
+    target = target.replace(/^  DEEPSEEK_API_KEY: \S+$/m, '  DEEPSEEK_API_KEY: ' + hit[1]);
+  } else if (/^refs:$/m.test(target)) {
+    target = target.replace(/^refs:$/m, 'refs:\n  DEEPSEEK_API_KEY: ' + hit[1]);
+  } else {
+    target = target.replace(/\s*$/, '') + '\nrefs:\n  DEEPSEEK_API_KEY: ' + hit[1] + '\n';
+  }
+  Zotero.File.putContents(path, target);
+  log('private-dsh: deepseek api key mirrored from desktop home');
+}
 
 /** Stop the current client if one exists; never throws. */
 async function stopClientSafely() {

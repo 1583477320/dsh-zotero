@@ -1,7 +1,7 @@
 {
   "name": "dsh-zotero-extension",
   "description": "Zotero 10 bootstrap extension: connects a Zotero library to a local dsh instance",
-  "version": "0.3.82",
+  "version": "0.3.85",
   "author": "dsh-zotero contributors",
   "license": "MIT",
   "private": true,
