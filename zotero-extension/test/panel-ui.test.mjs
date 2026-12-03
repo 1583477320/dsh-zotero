@@ -1550,16 +1550,19 @@ test('a throwing event handler is isolated and later deltas still apply', async 
   assert.ok(assistant[0].textContent.includes('still alive'));
 });
 
-test('a session on deepseek-official is pinned to the account route before sending', async () => {
-  // The pin used to target magpie/workbuddy. Because session.selectModel also
-  // persists the DEPLOYMENT default, every such pin was silently rewriting what
-  // NEW sessions would use — the user would switch to the account model and the
-  // next 新对话 would come back as magpie again.
+test('sending never rewrites the session model', async () => {
+  // Regression: the send-time "usable model" pin used to call
+  // session.selectModel(deepseek-account) whenever the selection was
+  // deepseek-official (or absent). Because session.selectModel also persists
+  // the DEPLOYMENT default, that pin flipped the chip to the default model on
+  // every send and made the next Zotero restart show the default too — even
+  // though official credentials are now synced and the user picked the route
+  // on purpose.
   const f = setup({
     script: controlsScript({
       'session.projections': () => projectionsFixture({
         modelSelection: {
-          next: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          next: { provider: 'deepseek', model: 'deepseek-chat' },
           lastUsed: null,
         },
       }),
@@ -1574,39 +1577,11 @@ test('a session on deepseek-official is pinned to the account route before sendi
   els.send.dispatch('command');
   await flush();
 
-  const pins = callsWith(f, 'session.selectModel');
-  assert.equal(pins.length, 1, 'the unusable session is pinned once');
-  assert.deepEqual(pins[0].payload, {
-    sessionId: 's1',
-    provider: 'deepseek-account',
-    model: 'deepseek-flash',
-    reasoningEffort: 'off',
-  }, 'the account route is the pin — it needs no API key and becomes the new-session default');
+  assert.equal(callsWith(f, 'session.selectModel').length, 0,
+    'the prompt must not silently switch models');
   assert.equal(callsWith(f, 'session.prompt').length, 1, 'the prompt still goes out');
-});
-
-test('a session already on the account route is left alone', async () => {
-  const f = setup({
-    script: controlsScript({
-      'session.projections': () => projectionsFixture({
-        modelSelection: {
-          next: { provider: 'deepseek-account', model: 'deepseek-flash' },
-          lastUsed: null,
-        },
-      }),
-      'session.modelCatalog': MODEL_CATALOG_FIXTURE,
-    }),
-  });
-  await f.ui.render();
-  await flush();
-
-  const els = f.ui.getElements();
-  els.input.value = 'hi';
-  els.send.dispatch('command');
-  await flush();
-
-  assert.equal(callsWith(f, 'session.selectModel').length, 0, 'no redundant pin');
-  assert.equal(callsWith(f, 'session.prompt').length, 1);
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat',
+    'the chosen model stays advertised');
 });
 
 test('a baseline running:false state before the turn starts does not fail the run', async () => {
@@ -3645,8 +3620,8 @@ test('choosing a reasoning effort includes reasoningEffort in the selectModel pa
   await flush();
 
   const els = f.ui.getElements();
-  assert.equal(controlLabel(els.modelChip), 'deepseek-reasoner',
-    'before the lazy load the raw model id is all the chip can say');
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · High',
+    'the catalog preloads in the background, so the explicit selection is already named');
   els.modelChip.dispatch('click');
   await flush();
   assert.equal(controlLabel(els.modelChip), 'DeepSeek Reasoner · High',
@@ -4184,9 +4159,11 @@ test('one session.projections read drives both chips and context.share stays unt
   assert.equal(callsWith(f, 'session.projections').length, 1,
     'one rpc feeds the model chip and the permission chip together');
   const els = f.ui.getElements();
-  assert.ok(controlLabel(els.modelChip).includes('deepseek-chat'));
+  assert.ok(controlLabel(els.modelChip).includes('DeepSeek Chat'),
+    'the model directory preloads so the selected route is named, not raw');
   assert.equal(controlLabel(els.permissionChip), '只读');
-  assert.equal(callsWith(f, 'session.modelCatalog').length, 0, 'both directories stay lazy');
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 1,
+    'model directory preloads for the label');
   assert.equal(callsWith(f, 'permissionPresets.catalog').length, 0);
 
   // The reader-quote → prompt path is orthogonal to the new controls.

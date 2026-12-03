@@ -2304,8 +2304,6 @@
     var controlsLoadedFor = null;
     /** Session-local selection from `modelSelection`, or null. */
     var currentModel = null;
-    /** sessionId -> true once its model route was checked before a prompt. */
-    var pinnedModels = {};
     /** Set by a chip click so the document outside-click handler skips it. */
     var suppressOutsideClick = false;
     /** Presets that change the risk posture and therefore need a confirmation. */
@@ -4282,56 +4280,6 @@
      * An image-only draft (no typed words, no quote) is sendable: the text
      * part may be the empty string as long as content is non-empty.
      */
-    /**
-     * The route this private dsh always has available: the DeepSeek **account**.
-     * It is signed in via the grant seeded from the desktop home, so it needs
-     * no API key. (The old fallback was `magpie/workbuddy/deepseek-v4.1-flash`;
-     * because `session.selectModel` also persists the deployment default, that
-     * pin was silently rewriting every NEW session's default to magpie.)
-     */
-    var FALLBACK_MODEL = {
-      provider: 'deepseek-account',
-      model: 'deepseek-flash',
-      reasoningEffort: 'off',
-    };
-
-    /**
-     * Pin the session onto a model route this dsh can actually serve.
-     *
-     * A session keeps whatever route it was created with, and a
-     * `deepseek-official` selection on a home without that credential fails
-     * every request. This switches to {@link FALLBACK_MODEL} (the account
-     * route) once per session. `session.selectModel` also persists the
-     * deployment default, so the pin keeps NEW sessions on the account route
-     * as well. Failures are logged and never block the send: the prompt then
-     * reports its own error.
-     *
-     * @param {string} sessionId - the session about to receive a prompt.
-     * @returns {Promise<void>}
-     */
-    async function ensureUsableModel(sessionId) {
-      if (pinnedModels[sessionId] === true) return;
-      pinnedModels[sessionId] = true;
-      try {
-        var projections = await rpc('session.projections', { sessionId: sessionId });
-        var values = projectionValuesOf(projections);
-        var selection = values === null
-          ? null
-          : normalizeModelSelection(values.modelSelection
-            && (values.modelSelection.next || values.modelSelection.lastUsed));
-        if (selection !== null && selection.provider !== 'deepseek-official') return;
-        await rpc('session.selectModel', {
-          sessionId: sessionId,
-          provider: FALLBACK_MODEL.provider,
-          model: FALLBACK_MODEL.model,
-          reasoningEffort: FALLBACK_MODEL.reasoningEffort,
-        });
-        // The chip must stop advertising the unusable route.
-        refreshSessionControls();
-      } catch (error) {
-      }
-    }
-
     async function send() {
       if (disposed) return;
       if (bridgeState !== 'ready') {
@@ -4349,13 +4297,7 @@
       }
       if (running) return; // the button is 停止, not 发送
 
-      // The private dsh inherits a default model the user may never have
-      // configured there (`deepseek-official`, which has no key inside the
-      // Zotero home and fails every turn). Pin the session onto the working
-      // route before the prompt so the first send always succeeds.
-      await ensureUsableModel(sessionId);
-
-        var text = pendingSelection === null
+      var text = pendingSelection === null
         ? own
         : composeSelectionMessage(pendingSelection, own);
 
@@ -5768,16 +5710,19 @@
     /**
      * Paint the effective model name as soon as the session controls land.
      *
-     * The catalog is otherwise loaded only when the menu opens, so a fresh
-     * session — whose projections carry no `modelSelection` yet — showed
-     * 「选择模型」 even though the Host was already running a default model.
-     * One background read fixes the label; failures keep the old behaviour.
+     * The catalog is otherwise loaded only when the menu opens, so without
+     * this a fresh session showed 「选择模型」 (Host already running a default)
+     * and a session WITH an explicit selection showed the raw model id
+     * (`deepseek-flash`) instead of its name. One background read fixes both.
      *
      * @returns {void}
      */
     function ensureModelLabel() {
       if (disposed) return;
-      if (currentModel !== null) return;
+      // The catalog is what maps a raw model id to its display name — needed
+      // for an explicit selection too. The old `currentModel !== null` guard
+      // skipped the preload whenever projections carried a selection, so the
+      // chip showed the raw id (`deepseek-flash`) until the menu was opened.
       if (modelCatalog !== null || modelCatalogPromise !== null) return;
       void loadModelCatalog().then(function (catalog) {
         if (disposed || catalog === null) return;
