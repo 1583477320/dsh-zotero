@@ -140,7 +140,7 @@ Zotero 主窗口**最右侧**有一个可停靠的聊天侧栏，边读文献边
 | 消息列表 | 用户 / 助手气泡；助手内容经内置 Markdown 渲染（粗体、行内/围栏代码、有序/无序列表、`>` 引用块、http(s) 链接；`javascript:` 链接降级为纯文本）。流式增量来自 `session/assistant-stream` 事件 |
 | 审批卡片 | `question/requested` 事件渲染选项卡片，点击经 `respond` 回传受理 / 取消。无法识别的 `approval/*` 事件**不伪造应答**，提示「请在 DSH 网页界面中处理此审批」 |
 | 图片附件 | 圆角盒内、输入框下方 actions 行里的**图片图标按钮**（与发送键同款蓝色方块） → XUL 文件选择框（仅图片）。校验：png/jpeg/webp/gif、单张 ≤8MB、每条 ≤4 张、总计 ≤24MB；选中后渲染可 × 移除的缩略 chip（`data:` 图，无需协议注册）。发送时组装为 `content = [text, …image]`（文字恒在前，**纯图消息也允许**）；用户气泡与转录/会话恢复都渲染缩略图——若宿主未持久化 image `data` 则优雅降级为纯文字。上限或解码失败给独立状态提示，不崩 |
-| 模型选择 | 圆角盒**下方**（画布上）的**模型 chip**（`模型名 · 推理档位`；无 → 「选择模型」）。首次点击懒加载 `session.modelCatalog`，按 provider 分组渲染菜单，模型下挂推理档位子行（适配器默认档高亮）。选中发 `session.selectModel`；当前值来自 `session.projections`（`modelSelection.next` → `lastUsed` → 目录 `default`），与权限共用同一次投影读取；目录/投影不可达各给独立降级文案 |
+| 模型选择 | 圆角盒**下方**（画布上）的**模型 chip**（`模型名 · 推理档位`；无 → 「选择模型」）。目录会在控件就绪后**静默预载**以拼出 chip 文案（失败则回退「选择模型」）；菜单按 provider 分组列出模型，底部单列**推理强度**分区，仅展示当前模型的档位（适配器默认档高亮）。选中发 `session.selectModel`；当前值来自 `session.projections`（`modelSelection.next` → `lastUsed` → 目录 `default`），与权限共用同一次投影读取；目录/投影不可达各给独立降级文案 |
 | 权限控制件 | 圆角盒**下方**（画布上）的**权限 chip** 显示**当前会话**权限（只读 / 工作区写入 / 完全访问 / 自动 / 自定义）。session.projections 不带 permissions 键时**整个控件隐藏**（官方语义）。点击某档即**切换当前会话**：rc.1 没有 session.setPermission，所以桥把它翻译成官方命令 commands.execute + /permission <preset>（宿主按 gentId 解析，桥负责把 sessionId 映射过去）。选中 danger-full-access / uto 会先弹**风险确认**（与 dsh-browser 同文案），确认后才生效；菜单脚注只读展示「新会话默认：X」。uto/custom 仅展示不可选 |
 | 输入框 | Enter 发送、Shift+Enter 换行；仅在桥状态 `ready` 时可用。生成中按钮变「停止」→ `session.cancel` |
 

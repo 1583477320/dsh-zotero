@@ -426,6 +426,10 @@
       selectModel: '选择模型',
       loadingModels: '正在加载模型…',
       modelUnavailable: '模型目录不可用',
+      // Reasoning levels live in their own menu section, not nested under
+      // every model row (dsh-browser puts them behind the model row's chevron;
+      // we surface one section for the active route).
+      modelReasoning: '推理强度',
       defaultReasoning: '默认',
       loadingPermissions: '正在加载权限…',
       permissionUnavailable: '权限目录不可用',
@@ -516,6 +520,10 @@
       selectModel: 'Select a model',
       loadingModels: 'Loading models…',
       modelUnavailable: 'Model directory unavailable',
+      // Reasoning levels live in their own menu section, not nested under
+      // every model row (dsh-browser puts them behind the model row's chevron;
+      // we surface one section for the active route).
+      modelReasoning: 'Reasoning',
       defaultReasoning: 'Default',
       loadingPermissions: 'Loading permissions…',
       permissionUnavailable: 'Permission directory unavailable',
@@ -1804,10 +1812,11 @@
     '  content: " · " attr(data-default-label);',
     '  color: var(--muted); font-size: 10px; font-weight: 400;',
     '}',
-    // Reasoning levels nest visually under their model row.
+    // Reasoning rows sit in their own 推理强度 section, aligned with the
+    // model rows (they used to be indented as children of each model).
     '.dsh-ui-control-effort {',
-    '  padding-left: 19px; padding-top: 3px; padding-bottom: 3px;',
-    '  font-size: 11px;',
+    '  padding-top: 3px; padding-bottom: 3px;',
+    '  font-size: 11.5px;',
     '}',
     '.dsh-ui-control-footnote {',
     '  color: var(--muted); font-size: 10px; line-height: 1.45;',
@@ -5718,7 +5727,7 @@
       return row;
     }
 
-    /** Nested reasoning rows under one model row (absent effort = default). */
+    /** Reasoning rows for one model, appended to the menu's 推理强度 section. */
     function appendEffortRows(provider, model, current) {
       var reasoning = model.reasoning;
       if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return;
@@ -5762,7 +5771,7 @@
       }
     }
 
-    /** Paint group titles, model rows and their nested effort rows. */
+    /** Paint group titles, model rows, then a 推理强度 section for the route. */
     function renderModelMenu(catalog) {
       if (!modelMenuEl) return;
       try {
@@ -5807,7 +5816,19 @@
               onClick: function () { void chooseModelRoute(providerId, modelId); },
             }));
           })(group.id, model.id);
-          appendEffortRows(group.id, model, current);
+        }
+      }
+      // Reasoning levels get their own section at the bottom of the menu,
+      // scoped to the route the user is actually on. Nesting them under every
+      // model row made the menu ~5x taller than the model list itself.
+      if (current !== null) {
+        var option = modelOptionOf(current.provider, current.model);
+        var reasoning = option === null ? null : option.model.reasoning;
+        if (reasoning && Array.isArray(reasoning.efforts) && reasoning.efforts.length > 0) {
+          var effortTitle = htmlNode('div', 'dsh-ui-control-group-title');
+          effortTitle.textContent = stringFrom('modelReasoning', 'Reasoning');
+          modelMenuEl.appendChild(effortTitle);
+          appendEffortRows(current.provider, option.model, current);
         }
       }
     }

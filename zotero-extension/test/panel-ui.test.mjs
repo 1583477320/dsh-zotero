@@ -2305,7 +2305,8 @@ test('STRINGS zh and en differ, and stringsForLocale maps locales as documented'
     'newChat', 'send', 'stop', 'promptFailed', 'sessionCreateFailed',
     // R3/R4 session controls: every user-facing control string must exist in
     // both tables and read differently per locale.
-    'selectModel', 'loadingModels', 'modelUnavailable', 'permissionUnavailable',
+    'selectModel', 'loadingModels', 'modelUnavailable', 'modelReasoning',
+    'permissionUnavailable',
     'permissionReadOnly', 'permissionDefaultSaved', 'permissionSwitchNote',
     'defaultPermission', 'defaultReasoning', 'loadingPermissions',
   ]) {
@@ -3308,7 +3309,8 @@ test('the model chip paints the catalog default before the menu is ever opened',
 
   const titles = findByClass(els.modelMenu, 'dsh-ui-control-group-title')
     .map((node) => node.textContent);
-  assert.deepEqual(titles, ['DeepSeek', 'OpenAI'], 'each group becomes a section title');
+  assert.deepEqual(titles, ['DeepSeek', 'OpenAI', '推理强度'],
+    'provider groups plus the standalone reasoning section');
 
   const models = findByClass(els.modelMenu, 'dsh-ui-control-model');
   assert.deepEqual(models.map((node) => node.getAttribute('data-model-id')),
@@ -3316,7 +3318,10 @@ test('the model chip paints the catalog default before the menu is ever opened',
   assert.equal(models.every((node) => node.getAttribute('role') === 'option'), true);
 
   const efforts = findByClass(els.modelMenu, 'dsh-ui-control-effort');
-  assert.equal(efforts.length, 4, 'reasoning models list their effort levels underneath');
+  assert.equal(efforts.length, 2, 'only the active model\'s effort levels are listed');
+  assert.deepEqual(
+    [...new Set(efforts.map((node) => node.getAttribute('data-model-id')))],
+    ['deepseek-chat'], 'the reasoning section is scoped to the active route');
   assert.deepEqual(
     efforts.filter((node) => node.getAttribute('data-effort') === '')
       .map((node) => node.getAttribute('data-model-id')),
@@ -3331,14 +3336,33 @@ test('the model chip paints the catalog default before the menu is ever opened',
   assert.equal(modelRow(f, 'deepseek-chat', '').getAttribute('aria-selected'), 'true');
   assert.equal(modelRow(f, 'deepseek-reasoner', '').hasAttribute('dsh-selected'), false);
 
-  // ...and the adapter default is marked on every reasoning model.
+  // ...and the adapter default is marked on the active model's effort row.
   assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('dsh-default'), 'true');
   assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('data-default-label'), '默认');
-  assert.equal(effortRow(f, 'deepseek-reasoner', 'high').getAttribute('dsh-default'), 'true');
-  assert.equal(effortRow(f, 'deepseek-reasoner', 'low').hasAttribute('dsh-default'), false);
   assert.equal(effortRow(f, 'deepseek-chat', '').getAttribute('dsh-selected'), 'true',
     'an absent effort on the selected route is its own selected value');
   assert.equal(effortRow(f, 'deepseek-chat', 'low').hasAttribute('dsh-selected'), false);
+});
+
+test('a non-reasoning model shows no reasoning section at all', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: { provider: 'openai', model: 'gpt-5' }, lastUsed: null },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+  }) });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.modelChip.dispatch('click');
+  await flush();
+
+  const titles = findByClass(els.modelMenu, 'dsh-ui-control-group-title')
+    .map((node) => node.textContent);
+  assert.deepEqual(titles, ['DeepSeek', 'OpenAI'],
+    'no 推理强度 heading when the active model has no efforts');
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-control-effort').length, 0);
 });
 
 test('choosing another model sends the exact selectModel payload and repaints the chip', async () => {
