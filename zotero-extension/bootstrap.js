@@ -423,8 +423,11 @@ async function startPrivateDsh() {
       } catch (bundleError) {
         log('private-dsh: bridge bundle install failed: ' + messageOf(bundleError));
       }
-      // The supervisor points the child's TEMP here, so it must exist first.
+      // The supervisor points the child's TEMP at <home>/tmp and its workdir
+      // at <home>/workspace (session cwd, shown as 当前工作目录). Both must
+      // exist before spawn — CreateProcess fails on a missing working dir.
       await IOUtils.makeDirectory(paths.homeDir + '\\tmp', { ignoreExisting: true });
+      await IOUtils.makeDirectory(paths.homeDir + '\\workspace', { ignoreExisting: true });
     }
 
     var launcher = await resolveDshLauncher();

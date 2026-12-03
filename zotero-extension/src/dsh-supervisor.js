@@ -69,7 +69,7 @@
    * @param {object} [baseEnv] - the parent process environment to inherit.
    * @param {string} [tempDir] - private temp directory; keeps the child's
    *   scratch files inside our home instead of an inherited (or missing) TEMP.
-   * @returns {{command: string, arguments: string[], environment: object}}
+   * @returns {{command: string, arguments: string[], environment: object, workdir: string}}
    */
   function buildInvocation(launcher, dshHome, baseEnv, tempDir) {
     var env = {};
@@ -89,6 +89,13 @@
       command: launcher.command,
       arguments: launcher.arguments,
       environment: env,
+      // Sessions inherit the child's cwd — the panel and the host webapp both
+      // display it as 当前工作目录. Without a pinned workdir that value is
+      // whatever directory Zotero happened to be launched from (non-deterministic
+      // on every fresh install, sometimes a protected path). Keeping it inside
+      // our home gives every user the same meaningful path and keeps agent
+      // writes out of real directories. bootstrap creates <home>/workspace.
+      workdir: dshHome + '\\workspace',
     };
   }
 
@@ -176,6 +183,9 @@
         command: invocation.command,
         arguments: invocation.arguments,
         environment: invocation.environment,
+        // Pinned inside our home so session cwd (shown as 当前工作目录 in the
+        // panel and host webapp) never leaks Zotero's launch directory.
+        workdir: invocation.workdir,
         stderr: 'pipe',
       });
       log('dsh-supervisor: child pid=' + String(proc.pid));

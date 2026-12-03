@@ -53,6 +53,9 @@ test('buildInvocation merges the parent env and sets the private DSH_HOME', () =
   assert.equal(inv.environment.DSH_PROFILE, 'web')
   assert.equal(inv.environment.PATH, 'C:/x', 'parent PATH is carried through')
   assert.equal(inv.environment.SystemRoot, 'C:/Windows')
+  // Session cwd (shown as 当前工作目录) must be pinned inside our home, not
+  // whatever directory Zotero was launched from.
+  assert.equal(inv.workdir, 'C:/ext/.dsh-home\\workspace')
 })
 
 // --------------------------------------------------------------------------
@@ -61,6 +64,7 @@ test('buildInvocation merges the parent env and sets the private DSH_HOME', () =
 function fakeSubprocess(chunks) {
   const queue = chunks.slice()
   const listeners = {}
+  const calls = []
   const child = {
     pid: 4321,
     stdout: {
@@ -75,8 +79,9 @@ function fakeSubprocess(chunks) {
   }
   return {
     child,
+    calls,
     Subprocess: {
-      async call() { return child },
+      async call(options) { calls.push(options); return child },
     },
   }
 }
@@ -97,6 +102,8 @@ test('supervisor starts, parses the URL, and reports it via onUrl', async () => 
   assert.equal(reported.port, 51234)
   assert.equal(sup.getInfo().token, 'tok123')
   assert.equal(sup.isRunning(), true)
+  assert.equal(fake.calls[0].workdir, 'C:/h\\workspace',
+    'the child cwd is pinned inside the private home (session 当前工作目录)')
 })
 
 test('supervisor stop() kills the child and marks not running', async () => {
