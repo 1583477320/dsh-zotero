@@ -2352,6 +2352,16 @@
     var modelFailure = '';
     /** Whether the current run has produced any assistant text. */
     var assistantTextThisRun = false;
+    /**
+     * Whether the Host has actually started this run's turn. Opening the
+     * `session/follow` subscription emits a baseline `session/state` with
+     * `running: false`, which arrives AFTER the local `running = true` and used
+     * to trip finishRun() — producing the false 「模型未返回任何内容」 before the
+     * real reply.
+     */
+    var turnStartedForThisRun = false;
+    /** Whether the user pressed 停止 for the current run (allows early finish). */
+    var stopRequested = false;
 
     var bridgeState = 'idle';
     var statusText = '';
@@ -4374,6 +4384,8 @@
       // previous turn can never be shown for this one.
       assistantTextThisRun = false;
       modelFailure = '';
+      turnStartedForThisRun = false;
+      stopRequested = false;
       running = true;
       updateComposerState();
 
@@ -4397,6 +4409,7 @@
     /** 停止 → `session.cancel`; the button only reverts on a terminal event. */
     async function stopTurn() {
       if (disposed) return;
+      stopRequested = true;
       var sessionId = currentSessionId;
       if (sessionId === null) {
         running = false;
@@ -4724,6 +4737,7 @@
       streamActive = true;
       // A fresh attempt: forget the previous run's text/failure bookkeeping.
       assistantTextThisRun = false;
+      turnStartedForThisRun = true;
       running = true;
       updateComposerState();
     }
@@ -4864,7 +4878,14 @@
         return;
       }
       if (payload.running === false) {
-        finishRun();
+        // The `session/follow` subscription emits a baseline state with
+        // running:false right when the prompt is admitted — BEFORE the Host
+        // flips the turn on. Finishing on that baseline produced a phantom
+        // 「模型未返回任何内容」 on the first message. Only a turn that the Host
+        // actually started (or one the user stopped) may finish here.
+        if (turnStartedForThisRun || stopRequested || assistantTextThisRun) {
+          finishRun();
+        }
         return;
       }
       if (payload.running === true) {
@@ -4903,49 +4924,12 @@
           setStatus(stringFrom('modelEmpty', 'The model returned no content'));
         }
       }
+      // The run is fully settled; the next send starts from a clean slate.
+      turnStartedForThisRun = false;
+      stopRequested = false;
     }
 
     /**
-     * One-line report of the panel's laid-out size vs the window, used to catch
-     * content-driven widening/pushing (the XUL box leaks preferred size when
-     * something inside stops clipping).
-     * @returns {string} e.g. `panel=400x900 window=1600` or `panel=?`.
-     */
-    function panelSizeDiag() {
-      var doc = win && win.document ? win.document : null;
-      var panel = doc && doc.getElementById ? doc.getElementById('dsh-zotero-panel') : null;
-      if (!panel || typeof panel.getBoundingClientRect !== 'function') return 'panel=?';
-      var rect = panel.getBoundingClientRect();
-      var windowWidth = doc.documentElement
-        && typeof doc.documentElement.clientWidth === 'number'
-        ? doc.documentElement.clientWidth : 0;
-      return 'panel=' + Math.round(rect.width) + 'x' + Math.round(rect.height)
-        + ' window=' + String(windowWidth)
-        + ' wrapper=' + String(getAttributeOf(panel, 'dsh-width'))
-        + ' actions=' + rectTextOf(composerActionsEl)
-        + ' controls=' + rectTextOf(composerControlsEl);
-    }
-
-    /**
-     * `bottom` and `height` of one element relative to the panel, so a clipped
-     * composer can be told apart from a missing one.
-     * @param {object} node - element to measure.
-     * @returns {string} e.g. `h37` or `?`.
-     */
-    function rectTextOf(node) {
-      if (!node || typeof node.getBoundingClientRect !== 'function') return '?';
-      var rect = node.getBoundingClientRect();
-      return String(Math.round(rect.height)) + '@' + Math.round(rect.bottom);
-    }
-
-    /** Attribute read that never throws (detached XUL nodes do). */
-    function getAttributeOf(node, name) {
-      try {
-        return node && typeof node.getAttribute === 'function'
-          ? String(node.getAttribute(name)) : '?';
-      } catch (_error) {
-        return '?';
-      }
     }
 
     /** Event types that legitimately produce no display row. */
@@ -4974,7 +4958,12 @@
         return;
       }
 
-      if (event.type === 'turn/start') return;
+      if (event.type === 'turn/start') {
+        // The Host really began a turn: a later `running: false` is a genuine
+        // terminal, not the follow-subscription baseline.
+        turnStartedForThisRun = true;
+        return;
+      }
       if (event.type === 'llm/retry' || event.type === 'llm/error') {
         // The failure detail is the only place the real model error appears.
         // Keep it so finishRun() can tell the user why nothing answered,

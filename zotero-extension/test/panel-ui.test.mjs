@@ -1609,6 +1609,62 @@ test('a session already on the account route is left alone', async () => {
   assert.equal(callsWith(f, 'session.prompt').length, 1);
 });
 
+test('a baseline running:false state before the turn starts does not fail the run', async () => {
+  // Opening session/follow emits the subscription baseline (running:false)
+  // AFTER the local running=true. Finishing on it flashed a phantom
+  // 「模型未返回任何内容」 on the first message, then the real reply arrived.
+  const f = setup({ script: controlsScript({}) });
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'hi';
+  els.send.dispatch('command');
+  await flush();
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true', 'locally running');
+
+  // The follow-subscription baseline arrives before the Host flips the turn on.
+  f.panelClient.emit({
+    rpcId: 'st0',
+    method: 'session/state',
+    payload: { sessionId: 's1', cursor: 0, active: true, running: false, queue: null, pendingInput: [] },
+  });
+  await flush();
+  assert.equal(els.status.textContent, '', 'no phantom model-empty error');
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true', 'the run is still in flight');
+
+  // Now the turn really starts and answers.
+  f.panelClient.emit({
+    rpcId: 'ev-ts',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/start', seq: 1, time: 1, data: {} },
+    },
+  });
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'ev-ch',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'hello' } },
+    },
+  });
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'st1',
+    method: 'session/state',
+    payload: { sessionId: 's1', cursor: 2, active: true, running: false, queue: null, pendingInput: [] },
+  });
+  await flush();
+
+  assert.equal(els.status.textContent, '', 'a real reply never shows a model error');
+  assert.equal(els.send.getAttribute('dsh-stop'), null, 'button reverted after the real terminal');
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 1);
+});
+
 test('a model failure is reported instead of silently dropping the empty bubble', async () => {
   // The bug: llm/retry was swallowed and stream `end` dropped the empty bubble,
   // so a broken model looked like a dead panel with no explanation.
