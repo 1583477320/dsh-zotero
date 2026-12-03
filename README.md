@@ -58,7 +58,7 @@ The artifact is `zotero-extension\dist\dsh-zotero.xpi`. For a first install on Z
 # One-shot distribution install (close Zotero first)
 $zotero = 'D:\Zotero'
 $src    = 'D:\dsh插件\dsh-zotero\zotero-extension\dist\dsh-zotero.xpi'
-$dest   = Join-Path $zotero 'distribution\extensions\dsh-zotero@dsh.local.xpi'
+$dest   = Join-Path $zotero 'distribution\extensions\dsh-zotero@yuelei.github.io.xpi'
 
 # 1) Build (from the workspace root)
 pnpm --filter dsh-zotero-extension run build
@@ -68,7 +68,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
 Copy-Item -LiteralPath $src -Destination $dest -Force
 
 # 3) Start/restart Zotero once so it registers the add-on (copies it into the
-#    profile and sets extensions.installedDistroAddon.dsh-zotero@dsh.local=true),
+#    profile and sets extensions.installedDistroAddon.dsh-zotero@yuelei.github.io=true),
 #    then come back here and press Enter
 Read-Host 'Staged. Restart Zotero once, then press Enter to delete distribution'
 
@@ -90,7 +90,7 @@ UI install (fallback, also the way to update): in Zotero choose **Tools → Add-
 ### Uninstall
 
 - **Bridge**: disable or remove `dsh-zotero-bridge` in the plugin manager (`plugin_manager` `set_bundle` / `remove_bundle`); the 12 tools disappear immediately.
-- **Extension**: close Zotero, delete `extensions\dsh-zotero@dsh.local.xpi` from the profile, and restart Zotero; the extension's `uninstall()` clears its `dsh-zotero.*` prefs. `~/.dsh/zotero-bridge-token` belongs to the DSH home and is kept by design — delete the file yourself if you want it gone.
+- **Extension**: close Zotero, delete `extensions\dsh-zotero@yuelei.github.io.xpi` from the profile, and restart Zotero; the extension's `uninstall()` clears its `dsh-zotero.*` prefs. `~/.dsh/zotero-bridge-token` belongs to the DSH home and is kept by design — delete the file yourself if you want it gone.
 
 ## Tools
 
@@ -170,7 +170,7 @@ DSH bundle configuration (the `config` of `dsh-zotero-bridge` in `dsh.profile.bu
 ### Confirming the bridge is live
 
 1. Call `zotero_list_libraries` as the Agent; success returns a **live** library array (this machine's example: `[{libraryID:1,name:"我的文库",type:"user",editable:true}]`).
-2. Check the Zotero profile `extensions.json`: `dsh-zotero@dsh.local` has `active: true` (`signedState: 0` is normal — Zotero does not enforce signing).
+2. Check the Zotero profile `extensions.json`: `dsh-zotero@yuelei.github.io` has `active: true` (`signedState: 0` is normal — Zotero does not enforce signing).
 3. Check the profile `prefs.js`: it contains `dsh-zotero.lastConfigUrl` (a value like `http://127.0.0.1:43199/zotero/bridge-config`).
 4. Query the discovery beacon:
 

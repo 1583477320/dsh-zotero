@@ -143,10 +143,20 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
   // bridge-browser uses for `typertGateway`/`connection`. A missing or
   // malformed service degrades with an info line; nothing throws.
   const serviceGet = (key: string): unknown => ctx.get(key)
-  const api = resolveHostApi(serviceGet, {
+  const resolveApiOnce = (): HostApi | undefined => resolveHostApi(serviceGet, {
     info: (message: string) => { ctx.logger.info(message) },
     warn: (message: string) => { ctx.logger.warn(message) },
   })
+  const api = resolveApiOnce()
+  // Cache the adapter so the event pump, `handleRpc` and `handleRespond` all
+  // share ONE instance: the pump's event generation owns the `ensureSessionFollow`
+  // that `session.prompt` relies on. Rebuilding per call would orphan the follow
+  // and starve the panel of assistant-stream deltas.
+  let cachedApi: HostApi | undefined = api
+  const apiProvider = (): HostApi | undefined => {
+    if (cachedApi === undefined) cachedApi = resolveApiOnce()
+    return cachedApi
+  }
   // `context.share` is OUR RPC (the gateway has no such method), served by
   // the server through the structural injector handle built here.
   const contextInjector = resolveContextInjector(serviceGet, {
@@ -165,6 +175,10 @@ export async function apply(ctx: Context, resolved: ResolvedConfig): Promise<voi
     // exactOptionalPropertyTypes: OMIT optional keys instead of setting them
     // to `undefined`, so the adapter value survives into the deps object.
     ...(api === undefined ? {} : { api }),
+    // Lazy re-resolution: the private background dsh can mount this bundle
+    // before `typertGateway`/`connection` register. The provider caches the
+    // first successful adapter so every consumer shares one instance.
+    apiProvider,
     ...(contextInjector === undefined ? {} : { contextInjector }),
     // Session-channel diagnostics (pump stopped / stalled) reach the host log.
     onWarn: (message: string) => { ctx.logger.warn(message) },

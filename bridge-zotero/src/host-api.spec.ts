@@ -467,7 +467,7 @@ describe('call', () => {
     // to look like an { ok: true, value } HostRpcResult. The old flat contract
     // passed such envelopes through; rc.1 wraps them as a value.
     const { api } = callHarness(async () => ({ ok: true, value: 42 }))
-    await expect(api.call(panelCall('session.state')))
+    await expect(api.call(panelCall('session.projections', { sessionId: 's1' })))
       .resolves.toEqual({ ok: true, value: { ok: true, value: 42 } })
   })
 
@@ -479,6 +479,80 @@ describe('call', () => {
     const { api } = callHarness(async () => returned)
     await expect(api.call(panelCall('session.cancel')))
       .resolves.toEqual({ ok: true, value: returned })
+  })
+
+  it('translates commands.execute sessionId into the descriptor agentId wire name', async () => {
+    // rc.1's `commands/execute` descriptor names its parameters `agentId`,
+    // `line` and `submittedAttachments` — passing `sessionId` makes the
+    // gateway reject the call with `arguments-invalid`. The panel speaks
+    // `sessionId`, so the bridge owns the translation.
+    const requests: GatewayInvokeRequest[] = []
+    const double = fakeGateway(async (request) => {
+      requests.push(request)
+      return { commandId: 'c1', result: { kind: 'success', text: 'preset read-only' } }
+    })
+    const api = createHostApi({
+      gateway: double.gateway,
+      connection: fakeConnection().connection,
+    })
+
+    await api.call(panelCall('commands.execute', {
+      sessionId: 's1',
+      line: '/permission read-only',
+    }))
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.namespace).toBe('commands')
+    expect(requests[0]?.method).toBe('execute')
+    expect(requests[0]?.args).toEqual({
+      agentId: 's1',
+      line: '/permission read-only',
+      submittedAttachments: [],
+    })
+  })
+
+  it('translates fileUploads.upload sessionId into the descriptor agentId + request', async () => {
+    // `fileUploads/upload` declares `scope: { context: 'agent', wire: 'agentId' }`
+    // plus a `request` parameter. Sending a bare `{request}` makes the gateway
+    // reject the call with `arguments-invalid`, which surfaced in the panel as
+    // "attaching a file does nothing".
+    const requests: GatewayInvokeRequest[] = []
+    const double = fakeGateway(async (request) => {
+      requests.push(request)
+      return { receiptId: 'r1', file: { attachmentId: 'a1', name: 'notes.md', bytes: 3 } }
+    })
+    const api = createHostApi({
+      gateway: double.gateway,
+      connection: fakeConnection().connection,
+    })
+
+    await api.call(panelCall('fileUploads.upload', {
+      sessionId: 's1',
+      data: 'YWJj',
+      name: 'notes.md',
+    }))
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.namespace).toBe('fileUploads')
+    expect(requests[0]?.method).toBe('upload')
+    expect(requests[0]?.args).toEqual({
+      agentId: 's1',
+      request: { data: 'YWJj', name: 'notes.md' },
+    })
+  })
+
+  it('omits an absent upload name instead of sending undefined', async () => {
+    const requests: GatewayInvokeRequest[] = []
+    const double = fakeGateway(async (request) => {
+      requests.push(request)
+      return { receiptId: 'r1' }
+    })
+    const api = createHostApi({
+      gateway: double.gateway,
+      connection: fakeConnection().connection,
+    })
+    await api.call(panelCall('fileUploads.upload', { sessionId: 's1', data: 'YWJj' }))
+    expect(requests[0]?.args).toEqual({ agentId: 's1', request: { data: 'YWJj' } })
   })
 
   it('prefers the gateway wire failure classifier and preserves its details', async () => {
@@ -531,7 +605,7 @@ describe('call', () => {
 
   it('maps a thrown Error to an internal failure', async () => {
     const { api } = callHarness((): Promise<unknown> => { throw new Error('boom') })
-    await expect(api.call(panelCall('session.state')))
+    await expect(api.call(panelCall('session.projections', { sessionId: 's1' })))
       .resolves.toEqual({ ok: false, error: { code: 'internal', message: 'boom', details: {} } })
   })
 
@@ -553,7 +627,7 @@ describe('call', () => {
     })
   })
 
-  it('maps the original six panel calls to the exact rc.1 target (Step-2 probe)', async () => {
+  it('maps the original panel calls to the exact rc.1 target (Step-2 probe)', async () => {
     // PROBE: record the REAL requests the implementation produces. The
     // expected table below is cross-checked against the authoritative
     // dsh-browser `remote-host-api.ts` invokeTarget (L920-941); if these two
@@ -572,7 +646,6 @@ describe('call', () => {
       panelCall('session.prompt', { sessionId: 's1', text: 'summarize' }),
       panelCall('session.cancel', { sessionId: 's1' }),
       panelCall('session.history', { sessionId: 's1', beforeSeq: 5, maxMessages: 10 }),
-      panelCall('session.state', { sessionId: 's1' }),
     ]
     for (const call of calls) await expect(api.call(call)).resolves.toMatchObject({ ok: true })
 
@@ -596,10 +669,8 @@ describe('call', () => {
         method: 'events',
         args: { request: { address: { kind: 'session', sessionId: 's1' }, beforeSeq: 5, maxMessages: 10 } },
       },
-      // session.state → @Remote('state') state(request, signal?)
-      { namespace: 'session', method: 'state', args: { request: { sessionId: 's1' } } },
     ])
-    expect(requests).toHaveLength(6)
+    expect(requests).toHaveLength(5)
     for (const request of requests) {
       expect(request.peer).toBe(connection.peer)
       expect(request.signal).toBe(SIGNAL)
@@ -608,9 +679,7 @@ describe('call', () => {
     await expect(api.call(panelCall('session.history', { sessionId: 's1', beforeSeq: 0 })))
       .resolves.toEqual({ ok: true, value: { events: [], hasMore: false } })
 
-    // Whitelist members that never become a Remote invoke:
-    //   context.share is served locally by the BridgeServer;
-    //   web.advertisedUrl has no Remote on this host.
+    // context.share is served locally by the BridgeServer, never as a Remote.
     await expect(api.call(panelCall('context.share', { text: 'x' }))).resolves.toEqual({
       ok: false,
       error: {
@@ -619,15 +688,8 @@ describe('call', () => {
         details: {},
       },
     })
-    await expect(api.call(panelCall('web.advertisedUrl'))).resolves.toEqual({
-      ok: false,
-      error: {
-        code: 'not-found',
-        message: 'zotero panel Host method "web.advertisedUrl" is unavailable',
-        details: {},
-      },
-    })
-    expect(requests).toHaveLength(7) // only the extra paged-history probe
+    // Five panel calls plus the paged-history probe below.
+    expect(requests).toHaveLength(6)
   })
 
   it('admits every method in the panel whitelist with its rc.1 target or documented degrade', async () => {
@@ -644,47 +706,43 @@ describe('call', () => {
       'session.prompt': { sessionId: 's1', text: 'hi' },
       'session.cancel': { sessionId: 's1' },
       'session.history': { sessionId: 's1', beforeSeq: 0 },
-      'session.state': { sessionId: 's1' },
       'session.modelCatalog': {},
       'session.selectModel': { sessionId: 's1', provider: 'ds', model: 'deepseek-chat' },
       'session.projections': { sessionId: 's1' },
       'context.share': { text: 'x' },
       'permissionPresets.catalog': {},
+      'commands.execute': { sessionId: 's1', line: '/permission danger-full-access' },
+      'workspace.archiveSession': { sessionId: 's1', stopActivity: true },
       'settings.describe': { ns: 'permission' },
-      'settings.mutate': {
-        ns: 'permission',
-        ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
-        expectedRevision: 4,
-      },
-      'web.advertisedUrl': {},
     }
 
     for (const method of PANEL_RPC_METHODS) {
       const result = await api.call(panelCall(method, payloads[method]))
-      if (method === 'context.share' || method === 'web.advertisedUrl') {
-        // Served locally by the BridgeServer, and no Remote on this host.
+      if (method === 'context.share') {
+        // Served locally by the BridgeServer: no Remote exists on this host.
         expect(result).toMatchObject({ ok: false, error: { code: 'not-found' } })
       } else {
         expect(result).toMatchObject({ ok: true })
       }
     }
 
-    // Twelve whitelist members reach a Remote; the other two degrade without
-    // a dispatch (context.share is local, web.advertisedUrl has no Remote).
-    expect(requests).toHaveLength(PANEL_RPC_METHODS.length - 2)
+    // Every whitelist member except context.share reaches a Remote;
+    // context.share is served locally by the BridgeServer.
+    expect(requests).toHaveLength(PANEL_RPC_METHODS.length - 1)
     expect(requests.map(({ namespace, method }) => `${namespace}/${method}`)).toEqual([
       'session/list',
       'session/create',
       'session/prompt',
       'session/cancel',
       'session/events',
-      'session/state',
       'session/modelCatalog',
       'session/selectModel',
       'session/projections',
       'permissionPresets/catalog',
+      'commands/execute',
+      'workspace/archiveSession',
       'settings/describe',
-      'settings/mutate',
+      'fileUploads/upload',
     ])
     for (const request of requests) {
       expect(request.peer).toBe(connection.peer)
@@ -692,7 +750,7 @@ describe('call', () => {
     }
   })
 
-  it('maps the six rc.1 control methods to their exact gateway target', async () => {
+  it('maps the rc.1 control methods to their exact gateway target', async () => {
     const requests: GatewayInvokeRequest[] = []
     const double = fakeGateway(async (request) => {
       requests.push(request)
@@ -707,11 +765,6 @@ describe('call', () => {
       panelCall('session.projections', { sessionId: 's1' }),
       panelCall('permissionPresets.catalog', {}),
       panelCall('settings.describe', { ns: 'permission' }),
-      panelCall('settings.mutate', {
-        ns: 'permission',
-        ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
-        expectedRevision: 7,
-      }),
     ]
     for (const call of calls) {
       await expect(api.call(call)).resolves.toEqual({ ok: true, value: 'ok' })
@@ -735,25 +788,13 @@ describe('call', () => {
       // so the panel's `{ns}` payload is intentionally ignored — the client
       // picks namespaces[] entry with ns === 'permission' for its revision.
       { namespace: 'settings', method: 'describe', args: {} },
-      // settings.mutate's payload IS the args object.
-      {
-        namespace: 'settings',
-        method: 'mutate',
-        args: {
-          ns: 'permission',
-          ops: [{ op: 'set', path: ['defaultPreset'], value: 'balanced' }],
-          expectedRevision: 7,
-        },
-      },
     ])
-    expect(requests).toHaveLength(6)
-    // The three zero-parameter calls must never degrade to args: undefined.
+    expect(requests).toHaveLength(5)
+    // The zero-parameter calls must never degrade to args: undefined.
     expect(requests[0]?.args).toEqual({})
     expect(requests[0]?.args).not.toBeUndefined()
     expect(requests[3]?.args).toEqual({})
     expect(requests[3]?.args).not.toBeUndefined()
-    expect(requests[4]?.args).toEqual({})
-    expect(requests[4]?.args).not.toBeUndefined()
   })
 
   it('keeps session.list on _request while session.selectModel uses request', async () => {

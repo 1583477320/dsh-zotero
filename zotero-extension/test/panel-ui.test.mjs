@@ -145,7 +145,15 @@ class FakeNode {
         event.defaultPrevented = true;
       };
     }
-    for (const handler of list) handler(event);
+    for (const handler of list) {
+      const value = handler(event);
+      // The shipped module runs in a separate `vm` realm, so its Promise is
+      // not an `instanceof` this realm's Promise; detect any thenable.
+      if (value && typeof value.then === 'function') {
+        event.handlerPromise = value;
+        this.ownerDocument.lastHandlerPromise = value;
+      }
+    }
     if (prevented) event.defaultPrevented = true;
     return event;
   }
@@ -686,6 +694,11 @@ async function stageImages(fixture, candidates) {
   fixture.picker.files = candidates;
   fixture.ui.getElements().imageButton.dispatch('command');
   await flush();
+  const p = fixture.lastHandlerPromise;
+  if (p) {
+    fixture.lastHandlerPromise = null;
+    await p;
+  }
 }
 
 /** Load panel-ui.js in a fresh vm context (protocol is not required). */
@@ -763,6 +776,8 @@ function setup(options = {}) {
     loadSessionId() {
       return persisted;
     },
+    loadArchivedSessions: options.loadArchivedSessions,
+    saveArchivedSessions: options.saveArchivedSessions,
     setTimeoutImpl(fn, delay) {
       const id = timerState.next++;
       timers.push({ id, fn, delay });
@@ -794,6 +809,7 @@ function setup(options = {}) {
     timers,
     timerState,
     strings,
+    picker,
   };
 }
 
@@ -1609,6 +1625,100 @@ test('a durable assistant/message settles the transient bubble without duplicati
 // 6. renderMarkdown
 // ===========================================================================
 
+test('renderMarkdown renders ATX headings, rules and pipe tables instead of leaking markers', () => {
+  const uiModule = loadUi();
+  const document = new FakeDocument();
+  const source = [
+    '## 1. 线性组合（logit）',
+    '正文第一段',
+    '',
+    '### 小节 **加粗**',
+    '',
+    '---',
+    '',
+    '| 章节 | 内容 | 备注 |',
+    '| --- | :--: | ---: |',
+    '| 架构 | 12 个工具 | 右对齐 |',
+    '| 工具 | 读取 7 个 | 第二行 |',
+  ].join('\n');
+
+  const fragment = uiModule.renderMarkdown(source, document);
+  const host = document.createElement('div');
+  host.appendChild(fragment);
+
+  const h2 = findByClass(host, 'md-h2');
+  assert.equal(h2.length, 1, 'level-2 heading');
+  assert.equal(h2[0].textContent, '1. 线性组合（logit）', 'the hashes are gone');
+  assert.equal(h2[0].tagName, 'H2');
+
+  const h3 = findByClass(host, 'md-h3');
+  assert.equal(h3.length, 1);
+  assert.equal(findByClass(h3[0], 'md-bold').length, 1, 'inline markup still works in a heading');
+
+  assert.equal(findByClass(host, 'md-hr').length, 1, 'horizontal rule');
+  assert.equal(host.textContent.includes('---'), false, 'no literal rule marker');
+
+  const table = findByClass(host, 'md-table')[0];
+  assert.ok(table, 'table rendered');
+  assert.equal(table.children.length, 2, 'thead + tbody');
+  const ths = table.children[0].children[0].children;
+  assert.deepEqual(ths.map((n) => n.textContent), ['章节', '内容', '备注']);
+  assert.equal(ths[1].style.textAlign, 'center', 'alignment row respected');
+  assert.equal(ths[2].style.textAlign, 'right');
+  const bodyRows = table.children[1].children;
+  assert.equal(bodyRows.length, 2, 'two data rows');
+  assert.deepEqual(bodyRows[0].children.map((n) => n.textContent), ['架构', '12 个工具', '右对齐']);
+  assert.equal(host.textContent.includes('|---'), false, 'no literal delimiter row');
+});
+
+test('renderMarkdown turns $…$, $$…$$ and \\(…\\) into MathML through the engine', () => {
+  const { ns } = loadScriptContext('panel-ui.js', { protocol: false });
+  const document = new FakeDocument();
+  const seen = [];
+  // Stand-in for the vendored Temml. Bootstrap installs the real engine on the
+  // namespace (`DSHZotero.temml`), which is exactly what the renderer reads.
+  ns.temml = {
+    render(tex, node, options) {
+      seen.push({ tex, display: options.displayMode });
+      node.appendChild(document.createTextNode('MATH(' + tex + ')'));
+    },
+  };
+
+  const fragment = ns.panelUi.renderMarkdown([
+    'inline $E = mc^2$ end',
+    '',
+    '$$',
+    '\\frac{a}{b}',
+    '$$',
+    '',
+    '\\[ x^2 \\]',
+    '',
+    'also \\(a+b\\) here',
+  ].join('\n'), document);
+  const host = document.createElement('div');
+  host.appendChild(fragment);
+
+  assert.deepEqual(seen.map((s) => s.tex), ['E = mc^2', '\\frac{a}{b}', 'x^2', 'a+b']);
+  assert.deepEqual(seen.map((s) => s.display), [false, true, true, false]);
+  assert.equal(findByClass(host, 'md-math-block').length, 2, 'two display formulas');
+  assert.equal(findByClass(host, 'md-math').length, 4, 'four hosts in total');
+});
+
+test('a lone $ and a currency pair stay literal text', () => {
+  const { ns } = loadScriptContext('panel-ui.js', { protocol: false });
+  const document = new FakeDocument();
+  const seen = [];
+  ns.temml = {
+    render(tex) { seen.push(tex); },
+  };
+
+  const fragment = ns.panelUi.renderMarkdown('costs $5 and $6, or a lone $ sign', document);
+  const host = document.createElement('div');
+  host.appendChild(fragment);
+  assert.deepEqual(seen, [], 'no formula was rendered');
+  assert.match(host.textContent, /\$5 and \$6/);
+});
+
 test('renderMarkdown handles bold, inline code, fences, lists, links and escapes raw markup', () => {
   const uiModule = loadUi();
   const document = new FakeDocument();
@@ -1783,6 +1893,186 @@ test('getCurrentSessionId() returns the active id and saveSessionId fires on cre
   assert.equal(f.ui.getCurrentSessionId(), 'new-1');
   assert.deepEqual(f.savedSessionIds, ['s1', 's2', 'new-1']);
   assert.equal(callsWith(f, 'session.create').length, 1);
+});
+
+test('archiving the last visible session lands on a brand-new empty chat', async () => {
+  // A catalog holding ONE session, already selected and persisted. Archiving it
+  // must not fall through to "the first session" (it is archived too) — the
+  // panel has to create a fresh chat instead of showing the archived transcript.
+  const only = {
+    sessionId: 's1',
+    updatedAt: 1,
+    running: false,
+    blank: false,
+    cwd: 'C:\\work\\paper',
+    projections: { asOfSeq: 0, values: { title: 'Only chat' } },
+  };
+  const f = setup({
+    persisted: 's1',
+    script: (method, payload) => {
+      if (method === 'session.list') return { items: [{ ...only }] };
+      if (method === 'session.create') return { sessionId: 'new-1' };
+      return defaultScript(method, payload);
+    },
+  });
+  await f.ui.render();
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 's1');
+
+  const els = f.ui.getElements();
+  els.archive.dispatch('click');
+  await flush();
+  oneByClass(els.permissionConfirm, 'dsh-ui-confirm-accept').dispatch('click');
+  await flush();
+
+  assert.equal(callsWith(f, 'session.create').length, 1, 'a fresh chat is created');
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1', 'the archived session is not re-opened');
+  const items = els.sessionMenu.children;
+  assert.equal(items.length, 1, 'only the new chat is offered');
+  assert.equal(items[0].getAttribute('value'), 'new-1');
+  assert.equal(items[0].getAttribute('label'), '新对话');
+});
+
+test('an archived persisted session is not restored when the panel opens', async () => {
+  const f = setup({
+    persisted: 's1',
+    script: (method, payload) => {
+      if (method === 'session.create') return { sessionId: 'new-1' };
+      return defaultScript(method, payload);
+    },
+    loadArchivedSessions: () => [{ sessionId: 's1', title: 'Existing chat' }],
+  });
+  await f.ui.render();
+  await flush();
+
+  assert.notEqual(f.ui.getCurrentSessionId(), 's1', 'the archived session stays closed');
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1');
+});
+
+test('the new-chat button is a bare plus sign with the wording in its tooltip', async () => {
+  const f = setup({ persisted: 's1' });
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+  assert.equal(controlLabel(els.newChat), '＋', 'glyph only, no 新对话 text');
+  assert.equal(els.newChat.getAttribute('tooltiptext'), '新对话');
+  assert.equal(els.newChat.getAttribute('aria-label'), '新对话');
+  assert.equal(els.archive.textContent, '归档', 'the archive button carries no count');
+});
+
+test('a session with no title is labelled 新对话, never its raw session id', async () => {
+  const f = setup({
+    persisted: '',
+    script: (method, payload) => {
+      if (method === 'session.list') return { items: [] };
+      if (method === 'session.create') return { sessionId: 'new-1' };
+      return defaultScript(method, payload);
+    },
+  });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  const items = els.sessionMenu.children;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].getAttribute('label'), '新对话', 'no raw id in the picker');
+  assert.equal(items[0].getAttribute('value'), 'new-1', 'the id is still the item value');
+
+  // An entry the Host sends without a projected title gets the same label.
+  const untitled = setup({
+    persisted: 'x1',
+    script: (method, payload) => {
+      if (method === 'session.list') {
+        return { items: [{ sessionId: 'x1', running: false, blank: false, cwd: '' }] };
+      }
+      return defaultScript(method, payload);
+    },
+  });
+  await untitled.ui.render();
+  await flush();
+  const untitledItems = untitled.ui.getElements().sessionMenu.children;
+  assert.equal(untitledItems[0].getAttribute('label'), '新对话');
+});
+
+test('clicking 新对话 twice in an empty chat does not create a second session', async () => {
+  // No persisted session and an empty catalog: initialize() creates `new-1`,
+  // so the panel is already sitting in a brand-new chat.
+  const f = setup({
+    persisted: '',
+    script: (method, payload) => {
+      if (method === 'session.list') return { items: [] };
+      return defaultScript(method, payload);
+    },
+  });
+  await f.ui.render();
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1');
+  assert.equal(callsWith(f, 'session.create').length, 1, 'the auto-create');
+
+  const els = f.ui.getElements();
+  els.newChat.dispatch('click');
+  await flush();
+  assert.equal(callsWith(f, 'session.create').length, 1, 'no second empty session');
+  assert.equal(f.ui.getCurrentSessionId(), 'new-1', 'still the same empty chat');
+  assert.match(els.status.textContent, /已经在新的对话里了/);
+});
+
+test('新对话 creates a session again once the current chat has a message', async () => {
+  const f = setup({
+    persisted: '',
+    script: (method, payload) => {
+      if (method === 'session.list') return { items: [] };
+      if (method === 'session.create') return { sessionId: 'new-1' };
+      return defaultScript(method, payload);
+    },
+  });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.input.value = 'hi';
+  els.send.dispatch('command');
+  await flush();
+
+  els.newChat.dispatch('click');
+  await flush();
+  // The used chat cannot be reused, and no blank is known any more, so the
+  // call goes out without a sessionId.
+  assert.equal(callsWith(f, 'session.create').length, 2, 'a used chat makes a fresh one');
+});
+
+test('新对话 reuses the blank session instead of minting a second one', async () => {
+  // Start: an existing conversation (s1) is listed, nothing is persisted, so
+  // initialize() creates `blank-1`. Switching to s1 and then clicking 新对话
+  // must hand `blank-1` back to the Host instead of leaving two empty chats.
+  const f = setup({
+    persisted: '',
+    script: (method, payload) => {
+      if (method === 'session.create') {
+        return { sessionId: payload && payload.sessionId ? payload.sessionId : 'blank-1' };
+      }
+      return defaultScript(method, payload);
+    },
+  });
+  await f.ui.render();
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 'blank-1', 'the auto-created blank is selected');
+
+  // Move to the conversation that has history.
+  const els = f.ui.getElements();
+  els.sessionSelect.value = 's1';
+  els.sessionSelect.dispatch('command');
+  await flush();
+  assert.equal(f.ui.getCurrentSessionId(), 's1');
+
+  els.newChat.dispatch('click');
+  await flush();
+
+  const creates = callsWith(f, 'session.create');
+  assert.equal(creates.length, 2);
+  assert.deepEqual(creates[1].payload, { sessionId: 'blank-1' },
+    'the known blank is reused, not duplicated');
+  assert.equal(f.ui.getCurrentSessionId(), 'blank-1', 'the reused blank is selected again');
 });
 
 test('sending without a session (after a create failure) issues no prompt', async () => {
@@ -2206,14 +2496,14 @@ test('createPanelUi validates its required seams', () => {
 // 13. image attachments (R2)
 // ===========================================================================
 
-test('the composer gains an icon-only 添加图片 button and a collapsed chip bar', async () => {
+test('the composer gains an icon-only 添加文件 button and a collapsed chip bar', async () => {
   const f = setup();
   await f.ui.render();
   const els = f.ui.getElements();
 
-  assert.ok(els.imageButton, 'image button exists');
-  assert.equal(els.imageButton.getAttribute('aria-label'), '添加图片');
-  assert.equal(els.imageButton.getAttribute('title'), '添加图片');
+  assert.ok(els.imageButton, 'file button exists');
+  assert.equal(els.imageButton.getAttribute('aria-label'), '添加文件');
+  assert.equal(els.imageButton.getAttribute('title'), '添加文件');
   assert.equal(els.imageButton.textContent, '', 'icon-only: no text label');
 
   // dsh-browser exact layout. Identity checks (not assert.equal) because this
@@ -2396,6 +2686,57 @@ test('an image-only message (no typed text) still sends with an empty text part'
   ]);
 });
 
+test('a non-image file stages through fileUploads.upload and sends a file part', async () => {
+  const script = (method) => {
+    if (method === 'fileUploads.upload') {
+      return { receiptId: 'rcpt-1', file: { attachmentId: 'att-1', name: 'notes.pdf', bytes: 5 } };
+    }
+    return defaultScript(method, null);
+  };
+  const f = setup({ script });
+  await f.ui.render();
+  const els = f.ui.getElements();
+  const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
+
+  await stageImages(f, [makeImageCandidate({ name: 'notes.pdf', mediaType: '', bytes })]);
+
+  const uploads = callsWith(f, 'fileUploads.upload');
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(uploads[0].payload, {
+    sessionId: 's1',
+    data: Buffer.from(bytes).toString('base64'),
+    name: 'notes.pdf',
+  });
+  assert.equal(draftChips(f).length, 1, 'a non-image chip is rendered');
+  assert.equal(oneByClass(draftChips(f)[0], 'dsh-ui-file-chip').getAttribute('value'), 'notes.pdf');
+
+  els.input.value = 'read this';
+  els.send.dispatch('command');
+  await flush();
+  assert.deepEqual(callsWith(f, 'session.prompt')[0].payload.content, [
+    { type: 'text', text: 'read this' },
+    { type: 'file', receiptId: 'rcpt-1' },
+  ]);
+});
+
+test('a non-image file with no text can be sent alone', async () => {
+  const script = (method) => method === 'fileUploads.upload'
+    ? { receiptId: 'rcpt-2', file: { attachmentId: 'a2', name: 'x.md', bytes: 3 } }
+    : defaultScript(method, null);
+  const f = setup({ script });
+  await f.ui.render();
+  const els = f.ui.getElements();
+
+  await stageImages(f, [makeImageCandidate({ name: 'x.md', mediaType: '', bytes: new Uint8Array([1, 2, 3]) })]);
+  els.send.dispatch('command');
+  await flush();
+
+  assert.deepEqual(callsWith(f, 'session.prompt')[0].payload.content, [
+    { type: 'text', text: '' },
+    { type: 'file', receiptId: 'rcpt-2' },
+  ]);
+});
+
 test('sending clears the draft and collapses the chip bar', async () => {
   const f = setup();
   await f.ui.render();
@@ -2555,10 +2896,9 @@ test('a decoder that rejects the image still keeps the file (measurement is meta
 
   await assert.doesNotReject(stageImages(f, [makeImageCandidate()]));
 
-  // img.onerror used to surface as a false "图片无法读取" and drop the
-  // file. Dimensions are never contractual, so the file is kept at 0x0.
+  // img.onerror is an ENVIRONMENTAL failure, not proof the file is corrupt:
+  // the file is kept (dimensions are never contractual).
   assert.equal(draftChips(f).length, 1, 'kept despite the local decoder refusing it');
-  assert.ok(f.logs.some((line) => line.includes('degraded')));
 });
 
 test('a decoder that never settles is rescued by the decode timeout', async () => {
@@ -2578,8 +2918,6 @@ test('a decoder that never settles is rescued by the decode timeout', async () =
   // time), not proof the file is corrupt: accept at 0x0 rather than
   // discarding a file the model may well be able to read.
   assert.equal(draftChips(f).length, 1, 'accepted without dimensions');
-  assert.ok(f.logs.some((line) => line.includes('degraded')),
-    'the degraded acceptance is logged');
   assert.equal(liveTimers(f, 5000).length, 0, 'the fired timeout is gone');
 });
 
@@ -2590,10 +2928,73 @@ test('an environmental measure failure still accepts the image at 0x0', async ()
   await stageImages(f, [makeImageCandidate({ name: 'figure.png' })]);
 
   assert.equal(draftChips(f).length, 1, 'kept despite unmeasurable size');
-  assert.ok(f.logs.some((line) => line.includes('degraded')));
 });
 
-test('a picker that rejects reports imageDecodeFailed and keeps the panel alive', async () => {
+test('archiving the visible session hides it and moves to another one', async () => {
+  const archived = []
+  const f = setup({
+    script: controlsScript({}),
+    saveArchivedSessions: (rows) => archived.push(rows),
+  })
+  await f.ui.render()
+  await flush()
+
+  const els = f.ui.getElements()
+  els.archive.dispatch('click')
+  await flush()
+
+  // Confirmation first: nothing archived yet.
+  assert.equal(els.permissionConfirm.style.display, '', 'the archive confirmation is shown')
+  assert.equal(callsWith(f, 'workspace.archiveSession').length, 0)
+
+  oneByClass(els.permissionConfirm, 'dsh-ui-confirm-accept').dispatch('click')
+  await flush()
+
+  const calls = callsWith(f, 'workspace.archiveSession')
+  assert.equal(calls.length, 1, 'the session is archived on the Host')
+  assert.deepEqual(calls[0].payload, { sessionId: 's1', stopActivity: true })
+  assert.ok(archived.length > 0, 'the archived set is persisted')
+  assert.equal(els.sessionSelect.value !== 's1', true, 'the picker left the archived session')
+  assert.match(els.status.textContent, /已归档/)
+})
+
+test('an archived session is filtered out of the picker', async () => {
+  const f = setup({
+    script: controlsScript({}),
+    loadArchivedSessions: () => [{ sessionId: 's1', title: 'first chat' }],
+  })
+  await f.ui.render()
+  await flush()
+
+  const els = f.ui.getElements()
+  const labels = () => els.sessionMenu.children.map((n) => n.getAttribute('value'))
+  assert.equal(labels().includes('s1'), false, 'the archived session is not offered')
+  // The archive button stays a plain archive control: no count, no restore list.
+  assert.equal(els.archive.textContent, '归档')
+})
+
+test('the chat root is an absolutely positioned flex column', () => {
+  // A block root made the XUL panel size itself from the transcript's
+  // preferred width/height: a long reply widened the panel and pushed the
+  // composer (and its send button) out of the window. Absolute positioning
+  // contributes nothing to that calculation, and the flex column lets the
+  // transcript scroll while the composer stays pinned.
+  const sheet = loadUi().STYLESHEET
+  assert.match(sheet, /\.dsh-ui-root\s*\{[^}]*position:\s*absolute/s)
+  assert.match(sheet, /\.dsh-ui-root\s*\{[^}]*display:\s*flex/s)
+  assert.match(sheet, /\.dsh-ui-root\s*\{[^}]*flex-direction:\s*column/s)
+  assert.match(sheet, /\.dsh-ui-messages\s*\{[^}]*flex:\s*1/s, 'the transcript absorbs the slack')
+  assert.match(sheet, /\.dsh-ui-messages\s*\{[^}]*overflow-y:\s*auto/s, 'and scrolls itself')
+  // Only the transcript may shrink: the composer clips, so a shrinkable
+  // composer collapses to its own min-content and cuts off the send button.
+  assert.match(
+    sheet,
+    /\.dsh-ui-sessions,\s*\.dsh-ui-status,\s*\.dsh-ui-composer,\s*\.dsh-ui-composer-controls\s*\{[^}]*flex:\s*0 0 auto/s,
+    'the chrome rows keep their natural height',
+  )
+})
+
+test('a picker that rejects surfaces a status and keeps the panel alive', async () => {
   const picker = {
     files: [],
     calls: 0,
@@ -2605,11 +3006,20 @@ test('a picker that rejects reports imageDecodeFailed and keeps the panel alive'
   const f = setup({ picker });
   await f.ui.render();
 
-  await assert.doesNotReject(stageImages(f, []));
+  // The handler swallows the rejection into the status line: an unhandled
+  // rejection used to leave "add file" looking like a silent no-op.
+  const event = f.ui.getElements().imageButton.dispatch('command');
+  assert.ok(event.handlerPromise, 'the image button handler returns its work promise');
+  await event.handlerPromise;
 
+  assert.equal(f.ui.getElements().status.textContent, 'Could not upload the file');
   assert.equal(draftChips(f).length, 0);
-  assert.ok(panelText(f.container).includes(f.strings.imageDecodeFailed));
-  assert.ok(f.logs.some((line) => line.includes('image picker failed')));
+  assert.equal(picker.calls, 1);
+
+  // The picker is usable again: the `picking` latch was released.
+  f.ui.getElements().imageButton.dispatch('command');
+  await flush();
+  assert.equal(picker.calls, 2);
 });
 
 test('with no picker seam and no XPCOM window, 添加图片 shows a status instead of throwing', async () => {
@@ -2690,7 +3100,6 @@ test('the exported validator enforces every image limit with a single error key'
 
   assert.equal(check({ mediaType: 'image/bmp', bytes: { length: 10 } }), 'imageUnsupported');
   assert.equal(check({ mediaType: 'image/png', bytes: { length: 9 * 1024 * 1024 } }), 'imageTooLarge');
-  assert.equal(check({ mediaType: 'image/png' }), 'imageDecodeFailed');
   assert.equal(check({ mediaType: 'image/png', bytes: { length: 10 } }, { count: 4, bytes: 0 }),
     'tooManyImages');
   assert.equal(
@@ -2750,7 +3159,45 @@ test('the model chip is anchored in the composer and starts at 「选择模型�
   assert.equal(els.permissionChip.disabled, true);
 });
 
-test('the first model-chip click lazily loads the catalog and renders groups, models and reasoning efforts', async () => {
+test('the click that opens a popup does not also close it (bubbling outside-click)', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      modelSelection: { next: null, lastUsed: null },
+    }),
+    'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+  }) })
+  // The outside-click seam is installed during buildUi(), so the fake document
+  // needs its listener registry BEFORE render.
+  const docListeners = new Map()
+  f.document.addEventListener = (type, handler) => {
+    if (!docListeners.has(type)) docListeners.set(type, [])
+    docListeners.get(type).push(handler)
+  }
+  f.document.removeEventListener = () => {}
+  await f.ui.render()
+  await flush()
+
+  const els = f.ui.getElements()
+  els.modelChip.dispatch('click')
+  await flush()
+  assert.equal(els.modelMenu.style.display, '', 'popup stays open after the opening click')
+
+  // A real browser bubbles the chip click to the document too; replay that so
+  // the one-shot suppression is consumed, then check an unrelated click.
+  for (const handler of docListeners.get('click') || []) {
+    handler({ type: 'click', target: els.modelChip, preventDefault() {} })
+  }
+  assert.equal(els.modelMenu.style.display, '', 'the bubbled chip click is ignored')
+
+  // A genuine outside click on an unrelated node still closes it.
+  const outside = f.document.createElement('div')
+  for (const handler of docListeners.get('click') || []) {
+    handler({ type: 'click', target: outside, preventDefault() {} })
+  }
+  assert.equal(els.modelMenu.style.display, 'none', 'an unrelated click closes the popup')
+})
+
+test('the model chip paints the catalog default before the menu is ever opened', async () => {
   const f = setup({ script: controlsScript({
     'session.projections': () => projectionsFixture({
       modelSelection: { next: null, lastUsed: null },
@@ -2761,14 +3208,16 @@ test('the first model-chip click lazily loads the catalog and renders groups, mo
   await flush();
 
   const els = f.ui.getElements();
-  assert.equal(controlLabel(els.modelChip), '选择模型', 'no selection and no catalog yet');
-  assert.equal(callsWith(f, 'session.modelCatalog').length, 0, 'the catalog is lazy');
+  // The projections carry no selection, so ONE background catalog read names
+  // the effective model instead of leaving the chip at 「选择模型」.
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 1, 'one eager label read');
+  assert.deepEqual(callsWith(f, 'session.modelCatalog')[0].payload, {});
+  assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat', 'the default names the chip');
 
+  // Opening the menu reuses that read: no second call.
   els.modelChip.dispatch('click');
   await flush();
-
-  assert.equal(callsWith(f, 'session.modelCatalog').length, 1, 'one load per opened menu');
-  assert.deepEqual(callsWith(f, 'session.modelCatalog')[0].payload, {});
+  assert.equal(callsWith(f, 'session.modelCatalog').length, 1, 'the menu reuses the cached catalog');
   assert.equal(els.modelChip.getAttribute('aria-expanded'), 'true');
   assert.equal(els.modelMenu.style.display, '', 'the popup is visible');
 
@@ -2951,7 +3400,7 @@ test('modelSelection.next wins over lastUsed', async () => {
   assert.equal(controlLabel(f.ui.getElements().modelChip), 'deepseek-reasoner');
 });
 
-test('with no next/lastUsed the catalog default becomes the chip label after the lazy load', async () => {
+test('with no next/lastUsed the catalog default becomes the chip label', async () => {
   const f = setup({ script: controlsScript({
     'session.projections': () => projectionsFixture({
       modelSelection: { next: null, lastUsed: null },
@@ -2960,10 +3409,8 @@ test('with no next/lastUsed the catalog default becomes the chip label after the
   }) });
   await f.ui.render();
   await flush();
-  assert.equal(controlLabel(f.ui.getElements().modelChip), '选择模型');
-
-  f.ui.getElements().modelChip.dispatch('click');
-  await flush();
+  // The eager label read already resolved the catalog default: the chip must
+  // not sit at 「选择模型」 while the Host is running a real model.
   assert.equal(controlLabel(f.ui.getElements().modelChip), 'DeepSeek Chat',
     'the catalog default is the fallback selection');
 });
@@ -3151,27 +3598,111 @@ test('projections with permissions shows the chip; the catalog marks the current
   assert.equal(permissionRow(f, 'auto').disabled, true, 'auto is display-only');
   assert.equal(permissionRow(f, 'custom').disabled, true, 'custom is derived state');
   assert.equal(permissionRow(f, 'danger-full-access').disabled, false,
-    'a defaultOptions preset may be written');
+    'a selectable preset may be switched to');
   assert.equal(oneByClass(els.permissionMenu, 'dsh-ui-control-footnote').textContent,
-    '仅修改新会话默认权限；当前会话不变');
+    '新会话默认：完全访问', 'the footnote reports the new-session default');
   assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 完全访问');
 
   // A display-only row must stay inert even when a host force-dispatches.
   permissionRow(f, 'auto').dispatch('click');
   await flush();
-  assert.equal(callsWith(f, 'settings.describe').length, 1);
-  assert.equal(callsWith(f, 'settings.mutate').length, 0);
+  assert.equal(callsWith(f, 'commands.execute').length, 0);
   assert.equal(controlLabel(chip), '工作区写入');
 });
 
-test('a preset click describes then mutates with the permission namespace revision and exact ops', async () => {
+test('choosing a risky preset asks for confirmation before switching the session', async () => {
   const f = setup({ script: controlsScript({
     'session.projections': () => projectionsFixture({
       permissions: { currentValue: 'workspace-write' },
     }),
     'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
     'settings.describe': DESCRIBE_FIXTURE,
-    'settings.mutate': DESCRIBE_AFTER_FIXTURE,
+    'commands.execute': { kind: 'ok', text: 'preset danger-full-access' },
+  }) })
+  await f.ui.render()
+  await flush()
+
+  const els = f.ui.getElements()
+  els.permissionChip.dispatch('click')
+  await flush()
+  permissionRow(f, 'danger-full-access').dispatch('click')
+  await flush()
+
+  // The dialog appears and nothing was switched yet.
+  assert.equal(els.permissionConfirm.style.display, '', 'the confirmation dialog is shown')
+  assert.equal(callsWith(f, 'commands.execute').length, 0, 'no switch before confirming')
+  assert.match(
+    els.permissionConfirm.textContent,
+    /切换到「完全访问」？/,
+    'the title names the target preset',
+  )
+  assert.match(
+    els.permissionConfirm.textContent,
+    /不再逐次征求批准/,
+    'the body carries the risk wording',
+  )
+
+  // The dialog's actions must carry visible labels: a native <button> once
+  // painted its background image over the red fill and rendered the white
+  // label invisible, so the controls are class-styled divs.
+  const accept = oneByClass(els.permissionConfirm, 'dsh-ui-confirm-accept')
+  const cancel = oneByClass(els.permissionConfirm, 'dsh-ui-confirm-cancel')
+  assert.equal(accept.getAttribute('role'), 'button')
+  assert.equal(cancel.getAttribute('role'), 'button')
+  assert.equal(accept.textContent, '切换', 'the accept control has a visible label')
+  assert.equal(cancel.textContent, '取消', 'the cancel control has a visible label')
+  assert.match(f.uiModule.STYLESHEET, /\.dsh-ui-confirm-accept\s*\{[^}]*background-color:\s*#d93b3b/s)
+  assert.match(f.uiModule.STYLESHEET, /\.dsh-ui-confirm-accept\s*\{[^}]*color:\s*#ffffff/s)
+
+  // Cancel keeps the current preset.
+  oneByClass(els.permissionConfirm, 'dsh-ui-confirm-cancel').dispatch('click')
+  await flush()
+  assert.equal(els.permissionConfirm.style.display, 'none', 'cancel closes the dialog')
+  assert.equal(callsWith(f, 'commands.execute').length, 0, 'cancel switches nothing')
+
+  // Confirming performs the switch.
+  els.permissionChip.dispatch('click')
+  await flush()
+  permissionRow(f, 'danger-full-access').dispatch('click')
+  await flush()
+  oneByClass(els.permissionConfirm, 'dsh-ui-confirm-accept').dispatch('click')
+  await flush()
+  const switches = callsWith(f, 'commands.execute')
+  assert.equal(switches.length, 1, 'confirm performs the switch')
+  assert.equal(switches[0].payload.line, '/permission danger-full-access')
+  assert.equal(els.permissionConfirm.style.display, 'none', 'the dialog closes after confirming')
+})
+
+test('a non-risky preset switches immediately without a confirmation', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'danger-full-access' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+    'commands.execute': { kind: 'ok', text: 'preset danger-full-access' },
+  }) })
+  await f.ui.render()
+  await flush()
+
+  const els = f.ui.getElements()
+  els.permissionChip.dispatch('click')
+  await flush()
+  permissionRow(f, 'read-only').dispatch('click')
+  await flush()
+
+  assert.equal(els.permissionConfirm.style.display, 'none', 'no dialog for a safe preset')
+  assert.equal(callsWith(f, 'commands.execute').length, 1, 'the safe preset switches at once')
+})
+
+test('a preset click switches THIS session through the /permission command', async () => {
+  const f = setup({ script: controlsScript({
+    'session.projections': () => projectionsFixture({
+      permissions: { currentValue: 'workspace-write' },
+    }),
+    'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
+    'settings.describe': DESCRIBE_FIXTURE,
+    'commands.execute': { kind: 'ok', text: 'preset read-only' },
   }) });
   await f.ui.render();
   await flush();
@@ -3182,58 +3713,37 @@ test('a preset click describes then mutates with the permission namespace revisi
   permissionRow(f, 'read-only').dispatch('click');
   await flush();
 
-  const describes = callsWith(f, 'settings.describe');
-  const mutates = callsWith(f, 'settings.mutate');
-  assert.equal(describes.length, 2, 'open-time writability check + a fresh revision for the write');
-  assert.equal(mutates.length, 1);
-  assert.ok(describes[1].index < mutates[0].index, 'describe immediately precedes mutate');
-  for (const describe of describes) {
-    assert.deepEqual(describe.payload, {}, 'settings.describe takes no arguments');
-    assert.equal(Object.keys(describe.rawPayload).length, 0);
-  }
-  assert.deepEqual(mutates[0].payload, {
-    ns: 'permission',
-    ops: [{ op: 'set', path: ['defaultPreset'], value: 'read-only' }],
-    // 99 is the `models` namespace revision in the same describe view; the
-    // permission write must carry the permission namespace's revision.
-    expectedRevision: 7,
+  const commands = callsWith(f, 'commands.execute');
+  assert.equal(commands.length, 1, 'the running session is switched, not the settings default');
+  assert.deepEqual(commands[0].payload, {
+    sessionId: 's1',
+    line: '/permission read-only',
   });
-  assert.equal(els.permissionControl.style.display, '',
-    'the control stays visible: the current session value did not change');
+  assert.equal(callsWith(f, 'settings.mutate').length, 0,
+    'settings.mutate only moves the new-session default and must not run');
+  assert.equal(els.status.textContent, '已切换当前会话权限');
 });
 
-test('a successful default save says the current session is unchanged and only the default labels move', async () => {
+test('a command error is reported and the chip keeps the old value', async () => {
   const f = setup({ script: controlsScript({
     'session.projections': () => projectionsFixture({
       permissions: { currentValue: 'workspace-write' },
     }),
     'permissionPresets.catalog': PERMISSION_CATALOG_FIXTURE,
     'settings.describe': DESCRIBE_FIXTURE,
-    'settings.mutate': DESCRIBE_AFTER_FIXTURE,
+    'commands.execute': { kind: 'error', text: 'unknown preset "read-only"' },
   }) });
   await f.ui.render();
   await flush();
 
   const els = f.ui.getElements();
-  const chip = els.permissionChip;
   els.permissionChip.dispatch('click');
   await flush();
-  assert.equal(controlLabel(chip), '工作区写入');
-  assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 完全访问');
-
   permissionRow(f, 'read-only').dispatch('click');
   await flush();
 
-  assert.equal(controlLabel(chip), '工作区写入',
-    'the current session value is projections data and must not move');
-  assert.equal(oneByClass(chip, 'dsh-ui-chip-sub').textContent, '默认: 只读',
-    'only the new-session default label moved');
-  assert.equal(els.status.textContent, '已更新新会话默认权限；当前会话不变');
-  assert.equal(permissionRow(f, 'workspace-write').getAttribute('dsh-selected'), 'true',
-    'the menu still highlights the session value');
-  assert.equal(permissionRow(f, 'read-only').getAttribute('dsh-default'), 'true',
-    'the menu now marks the saved default');
-  assert.equal(permissionRow(f, 'danger-full-access').hasAttribute('dsh-default'), false);
+  assert.match(els.status.textContent, /切换权限模式失败/);
+  assert.match(els.status.textContent, /unknown preset/);
 });
 
 test('a not-found settings.describe degrades the permission menu to read-only without crashing', async () => {
@@ -3387,7 +3897,7 @@ test('the session-control CSS is token-driven, capped and scrollable', async () 
     [/\.dsh-ui-control-menu\s*\{[^}]*background-color:\s*var\(--surface\)/s, 'surface background'],
     [/\.dsh-ui-control-menu\s*\{[^}]*border:\s*1px solid var\(--line\)/s, 'line border'],
     [/\.dsh-ui-control-menu\s*\{[^}]*border-radius:\s*8px/s, '8px radius'],
-    [/\.dsh-ui-control-menu\s*\{[^}]*max-height:\s*260px/s, '260px height cap'],
+    [/\.dsh-ui-control-menu\s*\{[^}]*max-height:\s*300px/s, '300px height cap'],
     [/\.dsh-ui-control-menu\s*\{[^}]*overflow-y:\s*auto/s, 'independent vertical scrolling'],
     [/\.dsh-ui-control-menu\s*\{[^}]*box-shadow:\s*var\(--shadow\)/s, 'design-token shadow'],
     [/\.dsh-ui-control-group-title\s*\{[^}]*color:\s*var\(--muted\)/s, 'muted group titles'],

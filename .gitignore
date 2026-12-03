@@ -4,3 +4,4 @@ node_modules/
 coverage/
 .artifacts/
 *.tsbuildinfo
+zotero-extension/src/bridge-bundle.js

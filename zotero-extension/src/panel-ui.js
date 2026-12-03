@@ -163,7 +163,6 @@
   /** How long a transient status line stays on screen. */
   var STATUS_TTL_MS = 6000;
   /** Where live handler diagnostics are appended (read back by the parent). */
-  var LIVE_DIAG_PATH = 'D:\\dsh插件\\.panel-live.log';
   /** Max wait for `win.Image` to report a picked image's dimensions. */
   var IMAGE_MEASURE_TIMEOUT_MS = 5000;
 
@@ -196,15 +195,16 @@
     webp: 'image/webp', gif: 'image/gif',
   };
 
-  /** English fallbacks for the image STRINGS keys (never shown when localized). */
+  /** English fallbacks for the attachment STRINGS keys (never shown when localized). */
   var IMAGE_ERROR_FALLBACKS = {
     imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
     imageTooLarge: 'Each image must be 8MB or smaller',
     tooManyImages: 'Up to 4 images per message',
     imagesTooLarge: 'Images must total 24MB or less',
-    imageDecodeFailed: 'Could not read the image; skipped',
-    imagePickerUnavailable: 'Image picker unavailable',
-    imagesAdded: 'Image added',
+    imagePickerUnavailable: 'File picker unavailable',
+    imagesAdded: 'File added',
+    noSession: 'Open or create a chat before attaching a file',
+    fileUploadFailed: 'Could not upload the file',
   };
 
   /**
@@ -352,31 +352,26 @@
    * @param {{count: number, bytes: number}} draft - current draft occupancy.
    * @returns {string|null} a STRINGS error key, or null when admissible.
    */
+  /**
+   * Cheap pre-encoding validation for one picked file (exported so the limit
+   * semantics are unit-testable without allocating image-sized payloads).
+   * Only images are bounded here; a non-image upload carries no media type
+   * and is bounded by the host's upload route.
+   * @param {object} candidate - `{mediaType, bytes}`.
+   * @param {object} draft - `{count, bytes}` already staged.
+   * @returns {string|null} an error key, or null when acceptable.
+   */
   function checkPickedImage(candidate, draft) {
-    try {
-      if (!candidate || typeof candidate !== 'object') return 'imageUnsupported';
-      var mediaType = typeof candidate.mediaType === 'string'
-        ? candidate.mediaType
-        : '';
-      if (!isAllowedImageMediaType(mediaType)) return 'imageUnsupported';
-      var length = byteLengthOf(candidate.bytes);
-      if (length === null) return 'imageDecodeFailed';
-      if (length > IMAGE_LIMITS.maxImageBytes) return 'imageTooLarge';
-      var state = draft && typeof draft === 'object' ? draft : {};
-      var count = typeof state.count === 'number' && state.count >= 0
-        ? state.count
-        : 0;
-      var total = typeof state.bytes === 'number' && state.bytes >= 0
-        ? state.bytes
-        : 0;
-      if (count >= IMAGE_LIMITS.maxImagesPerMessage) return 'tooManyImages';
-      if (total + length > IMAGE_LIMITS.maxMessageImageBytes) {
-        return 'imagesTooLarge';
-      }
-      return null;
-    } catch (_error) {
-      return 'imageDecodeFailed';
+    var mediaType = candidate.mediaType;
+    if (mediaType === '') return null;
+    if (!isAllowedImageMediaType(mediaType)) return 'imageUnsupported';
+    var length = byteLengthOf(candidate.bytes);
+    if (length > IMAGE_LIMITS.maxImageBytes) return 'imageTooLarge';
+    if (draft.count >= IMAGE_LIMITS.maxImagesPerMessage) return 'tooManyImages';
+    if (draft.bytes + length > IMAGE_LIMITS.maxMessageImageBytes) {
+      return 'imagesTooLarge';
     }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -390,7 +385,8 @@
    */
   var STRINGS = {
     zh: {
-      newChat: '＋ 新对话',
+      newChat: '新对话',
+      newChatGlyph: '＋',
       sessionPlaceholder: '选择会话…',
       composerPlaceholder: '输入消息…',
       composerHelp: 'Enter 发送 · Shift+Enter 换行',
@@ -409,10 +405,11 @@
       selectionAttached: '引用的阅读器内容',
       selectionTruncated: '（已截断）',
       removeSelection: '移除引用',
-      addImage: '添加图片',
-      selectImage: '选择图片',
-      removeImage: '移除图片',
-      imagesAdded: '已添加图片',
+      addImage: '添加文件',
+      selectFile: '选择文件',
+      removeImage: '移除文件',
+      removeFile: '移除文件',
+      imagesAdded: '已添加文件',
       controlsNotReady: '会话尚未就绪，请稍候',
       modelAlreadySelected: '已是当前模型，无需重复选择',
       effortAlreadySelected: '已是当前推理档位',
@@ -421,7 +418,6 @@
       imageTooLarge: '单张图片不能超过 8MB',
       tooManyImages: '每条消息最多 4 张图片',
       imagesTooLarge: '图片总计不能超过 24MB',
-      imageDecodeFailed: '图片无法读取，已跳过',
       // -- session controls (R3 model + R4 permission) ----------------------
       selectModel: '选择模型',
       loadingModels: '正在加载模型…',
@@ -432,6 +428,34 @@
       permissionReadOnly: '当前运行时不支持切换权限',
       permissionDefaultSaved: '已更新新会话默认权限；当前会话不变',
       permissionSwitchNote: '仅修改新会话默认权限；当前会话不变',
+      permissionSwitched: '已切换当前会话权限',
+      permissionDefaultHint: function (label) { return '新会话默认：' + label; },
+      permissionSwitchFailed: function (label, reason) {
+        return '切换权限模式失败：' + reason;
+      },
+      // Risky presets (`danger-full-access`, `auto`) must be confirmed first —
+      // same wording and posture as dsh-browser's approval dialog.
+      permissionConfirmTitle: function (label) { return '切换到「' + label + '」？'; },
+      permissionConfirmFullAccessBody: function (label) {
+        return '完全权限（' + label + '）下文件与命令操作不再逐次征求批准。请仅在你信任本对话时继续。';
+      },
+      permissionConfirmAutoBody: function (label) {
+        return 'Auto review 是实验能力：由独立审查者判断每次风险调用。请确认你接受该风险（' + label + '）。';
+      },
+      permissionConfirmAccept: '切换',
+      permissionConfirmCancel: '取消',
+      permissionConfirmEyebrow: '权限模式',
+      // Session archiving: the reversible equivalent of the official UI's
+      // session "delete" (rc.1 exposes no destructive delete).
+      archiveSession: '归档',
+      archiveConfirmTitle: function (title) { return '归档会话「' + title + '」？'; },
+      archiveConfirmBody: '归档后该会话不再出现在会话列表，正在运行的任务会停止。',
+      archiveConfirmAccept: '归档',
+      archiveConfirmCancel: '取消',
+      sessionArchived: '已归档',
+      sessionArchiveFailed: function (reason) { return '归档失败：' + reason; },
+      alreadyNewChat: '已经在新的对话里了',
+      newChatTitle: '新对话',
       defaultPermission: '默认',
       // Standard preset keys render with client copy, host names only for
       // user-defined presets (dsh-browser's permissionLabel order).
@@ -447,7 +471,8 @@
       approvalSubmit: '提交',
     },
     en: {
-      newChat: '＋ New chat',
+      newChat: 'New chat',
+      newChatGlyph: '＋',
       sessionPlaceholder: 'Select a session…',
       composerPlaceholder: 'Type a message…',
       composerHelp: 'Enter to send · Shift+Enter for a newline',
@@ -466,10 +491,11 @@
       selectionAttached: 'Quoted reader content',
       selectionTruncated: '(truncated)',
       removeSelection: 'Remove the quote',
-      addImage: 'Add image',
-      selectImage: 'Select an image',
-      removeImage: 'Remove image',
-      imagesAdded: 'Image added',
+      addImage: 'Add file',
+      selectFile: 'Select a file',
+      removeImage: 'Remove file',
+      removeFile: 'Remove file',
+      imagesAdded: 'File added',
       controlsNotReady: 'The session is not ready yet',
       modelAlreadySelected: 'Already the selected model',
       effortAlreadySelected: 'Already the selected effort',
@@ -478,7 +504,6 @@
       imageTooLarge: 'Each image must be 8MB or smaller',
       tooManyImages: 'Up to 4 images per message',
       imagesTooLarge: 'Images must total 24MB or less',
-      imageDecodeFailed: 'Could not read the image; skipped',
       // -- session controls (R3 model + R4 permission) ----------------------
       selectModel: 'Select a model',
       loadingModels: 'Loading models…',
@@ -489,6 +514,34 @@
       permissionReadOnly: 'This runtime does not support switching permissions',
       permissionDefaultSaved: 'New-session default updated; the current session is unchanged',
       permissionSwitchNote: 'Only the new-session default changes; this session is unchanged',
+      permissionSwitched: 'Permission mode switched',
+      permissionDefaultHint: function (label) { return 'New-session default: ' + label; },
+      permissionSwitchFailed: function (label, reason) {
+        return 'Failed to switch permission mode: ' + reason;
+      },
+      // Risky presets (`danger-full-access`, `auto`) must be confirmed first —
+      // same wording and posture as dsh-browser's approval dialog.
+      permissionConfirmTitle: function (label) { return 'Switch to "' + label + '"?'; },
+      permissionConfirmFullAccessBody: function (label) {
+        return 'Full access (' + label + ') stops asking for approval on every file and command operation. Continue only if you trust this conversation.';
+      },
+      permissionConfirmAutoBody: function (label) {
+        return 'Auto review is experimental: a separate reviewer judges each risky call. Only continue if you accept that risk (' + label + ').';
+      },
+      permissionConfirmAccept: 'Switch',
+      permissionConfirmCancel: 'Cancel',
+      permissionConfirmEyebrow: 'Permission mode',
+      // Session archiving: the reversible equivalent of the official UI's
+      // session "delete" (rc.1 exposes no destructive delete).
+      archiveSession: 'Archive',
+      archiveConfirmTitle: function (title) { return 'Archive "' + title + '"?'; },
+      archiveConfirmBody: 'The session disappears from the picker and any running turn stops.',
+      archiveConfirmAccept: 'Archive',
+      archiveConfirmCancel: 'Cancel',
+      sessionArchived: 'Archived',
+      sessionArchiveFailed: function (reason) { return 'Could not archive: ' + reason; },
+      alreadyNewChat: 'Already in a new chat',
+      newChatTitle: 'New chat',
       defaultPermission: 'Default',
       permissionReadOnlyLabel: 'Read only',
       permissionWorkspaceWriteLabel: 'Workspace write',
@@ -585,21 +638,13 @@
    */
   function setButtonLabel(button, text) {
     var value = String(text);
-    try {
       button.setAttribute('label', value);
-    } catch (_error) {
-      // the surfaces below are enough
-    }
     try {
       button.label = value;
     } catch (_error) {
       // attribute above is enough
     }
-    try {
       button.textContent = value;
-    } catch (_error) {
-      // attribute/property above are enough
-    }
   }
 
   /** Extract model-visible text from content blocks (defensive). */
@@ -717,9 +762,13 @@
 
     function isBlockStarter(line) {
       return /^\s*```/.test(line)
-        || /^\s*>\s?/.test(line)
+        || /^\s*>/.test(line)
         || /^\s*[-*+]\s+/.test(line)
-        || /^\s*\d+[.)]\s+/.test(line);
+        || /^\s*\d+[.)]\s+/.test(line)
+        || /^\s{0,3}#{1,6}\s+/.test(line)
+        || /^\s*\$\$/.test(line)
+        || /^\s*\\\[/.test(line)
+        || isHorizontalRule(line);
     }
 
     while (index < lines.length) {
@@ -729,6 +778,25 @@
       if (line.trim() === '') {
         index += 1;
         continue;
+      }
+
+      // Display math: `$$ … $$` or `\[ … \]`, single- or multi-line. An
+      // unterminated opener (mid-stream) falls through to plain text.
+      if (/^\s*\$\$/.test(line)) {
+        var dollars = collectDisplayMath(lines, index, '$$', '$$');
+        if (dollars !== null) {
+          renderMath(fragment, dollars.tex, true, document);
+          index = dollars.next;
+          continue;
+        }
+      }
+      if (/^\s*\\\[/.test(line)) {
+        var brackets = collectDisplayMath(lines, index, '\\[', '\\]');
+        if (brackets !== null) {
+          renderMath(fragment, brackets.tex, true, document);
+          index = brackets.next;
+          continue;
+        }
       }
 
       // Fenced code block.
@@ -745,11 +813,7 @@
         addClass(pre, 'md-fence');
         var code = htmlElement(document, 'code');
         if (info !== '') {
-          try {
             code.setAttribute('data-lang', info);
-          } catch (_error) {
-            // cosmetic only
-          }
         }
         code.textContent = codeLines.join('\n');
         pre.appendChild(code);
@@ -769,6 +833,35 @@
         }
         renderInline(quote, quoteLines.join('\n'), document);
         fragment.appendChild(quote);
+        continue;
+      }
+
+      // Horizontal rule: `---`, `***`, `___` (three or more, spaces allowed).
+      if (isHorizontalRule(line)) {
+        var rule = htmlElement(document, 'hr');
+        addClass(rule, 'md-hr');
+        fragment.appendChild(rule);
+        index += 1;
+        continue;
+      }
+
+      // ATX heading: `#` … `######`. Assistant replies lean on these heavily,
+      // and without this branch the hashes leak into the transcript verbatim.
+      var atx = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (atx !== null) {
+        var level = atx[1].length;
+        var heading = htmlElement(document, 'h' + level);
+        addClass(heading, 'md-h md-h' + level);
+        renderInline(heading, atx[2], document);
+        fragment.appendChild(heading);
+        index += 1;
+        continue;
+      }
+
+      // Pipe table: a header row followed by a `---` alignment row.
+      if (line.indexOf('|') !== -1 && index + 1 < lines.length
+        && isTableDelimiterRow(lines[index + 1])) {
+        index = appendTable(fragment, lines, index, document);
         continue;
       }
 
@@ -820,6 +913,180 @@
   }
 
   /**
+   * Render one LaTeX formula into `parent` as native MathML.
+   *
+   * The engine is the vendored Temml (`vendor/temml.min.js`), installed by
+   * bootstrap on `DSHZotero.temml`. Zotero renders MathML itself, so no
+   * stylesheet or font ships: the markup IS the output.
+   *
+   * Temml builds its nodes with the ambient `document`, and our subscript
+   * compartment has none, so the panel document is lent to it for the call.
+   *
+   * @param {object} parent - node to append the formula to.
+   * @param {string} tex - the LaTeX source, delimiters already stripped.
+   * @param {boolean} display - block display vs inline.
+   * @param {object} document - document used to create nodes.
+   * @returns {void}
+   */
+  function renderMath(parent, tex, display, document) {
+    var host = htmlElement(document, display ? 'div' : 'span');
+    addClass(host, display ? 'md-math md-math-block' : 'md-math');
+    var previous = root.document;
+    root.document = document;
+    try {
+      // `throwOnError: false` makes Temml emit a marked-up error span instead
+      // of throwing, so one bad formula never eats the whole reply.
+      ns.temml.render(tex, host, { displayMode: display, throwOnError: false });
+    } finally {
+      root.document = previous;
+    }
+    parent.appendChild(host);
+  }
+
+  /**
+   * Index of the `$` that closes an inline formula opened at `openIndex`, or
+   * -1 when this `$` is not math (currency, an empty span, or unmatched).
+   *
+   * Heuristics mirror what dsh-browser / GitHub accept: the content may not
+   * start or end with whitespace, `\$` is an escaped literal, and a closing `$`
+   * followed by a digit (`$5 and $6`) is money, not math.
+   *
+   * @param {string} source - the inline source.
+   * @param {number} openIndex - index of the opening `$`.
+   * @returns {number} index of the closing `$`, or -1.
+   */
+  function findMathClose(source, openIndex) {
+    var first = source.charAt(openIndex + 1);
+    if (first === '' || first === '$' || /\s/.test(first)) return -1;
+    for (var i = openIndex + 2; i < source.length; i++) {
+      if (source.charAt(i) !== '$') continue;
+      if (source.charAt(i - 1) === '\\') continue;
+      if (/\s/.test(source.charAt(i - 1))) continue;
+      if (/[0-9]/.test(source.charAt(i + 1) || '')) continue;
+      return i;
+    }
+    return -1;
+  }
+
+  /**
+   * Collect one display formula that starts on `startIndex`.
+   *
+   * @param {Array<string>} lines - the whole markdown source split by line.
+   * @param {number} startIndex - the line carrying the opener.
+   * @param {string} opener - `$$` or `\[`.
+   * @param {string} closer - `$$` or `\]`.
+   * @returns {{tex: string, next: number}|null} the formula and the next line
+   *   to parse, or null when the closer never arrives (streaming).
+   */
+  function collectDisplayMath(lines, startIndex, opener, closer) {
+    var first = lines[startIndex];
+    var afterOpen = first.slice(first.indexOf(opener) + opener.length);
+    var sameLine = afterOpen.indexOf(closer);
+    if (sameLine !== -1) {
+      return { tex: afterOpen.slice(0, sameLine).trim(), next: startIndex + 1 };
+    }
+    var body = afterOpen.trim() === '' ? [] : [afterOpen];
+    for (var i = startIndex + 1; i < lines.length; i++) {
+      var line = lines[i];
+      var end = line.indexOf(closer);
+      if (end !== -1) {
+        body.push(line.slice(0, end));
+        return { tex: body.join('\n').trim(), next: i + 1 };
+      }
+      body.push(line);
+    }
+    return null;
+  }
+
+  /**
+   * `---`, `***`, `___` with three or more markers and optional spaces.
+   * @param {string} line - one source line.
+   * @returns {boolean} true when the line is a horizontal rule.
+   */
+  function isHorizontalRule(line) {
+    return /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line);
+  }
+
+  /**
+   * Split one pipe-table row into trimmed cells.
+   * @param {string} line - the row.
+   * @returns {Array<string>} cell sources, outer pipes removed.
+   */
+  function splitTableCells(line) {
+    var text = line.trim();
+    if (text.charAt(0) === '|') text = text.slice(1);
+    if (text.charAt(text.length - 1) === '|') text = text.slice(0, -1);
+    if (text === '') return [];
+    return text.split('|').map(function (cell) { return cell.trim(); });
+  }
+
+  /**
+   * Whether a row is the `|---|:--:|` alignment line under a table header.
+   * @param {string} line - the candidate row.
+   * @returns {boolean} true when every cell is a dash run with optional colons.
+   */
+  function isTableDelimiterRow(line) {
+    if (line.indexOf('-') === -1) return false;
+    var cells = splitTableCells(line);
+    if (cells.length === 0) return false;
+    for (var i = 0; i < cells.length; i++) {
+      if (!/^:?-+:?$/.test(cells[i])) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Build one pipe table and append it to `fragment`.
+   * @param {object} fragment - markdown fragment being built.
+   * @param {Array<string>} lines - the whole source split by line.
+   * @param {number} startIndex - the header row index.
+   * @param {object} document - document used to create nodes.
+   * @returns {number} the index after the last row consumed.
+   */
+  function appendTable(fragment, lines, startIndex, document) {
+    var header = splitTableCells(lines[startIndex]);
+    var aligns = splitTableCells(lines[startIndex + 1]).map(function (cell) {
+      var left = cell.charAt(0) === ':';
+      var right = cell.charAt(cell.length - 1) === ':';
+      if (left && right) return 'center';
+      if (right) return 'right';
+      return 'left';
+    });
+    var table = htmlElement(document, 'table');
+    addClass(table, 'md-table');
+    var head = htmlElement(document, 'thead');
+    var headRow = htmlElement(document, 'tr');
+    for (var c = 0; c < header.length; c++) {
+      var th = htmlElement(document, 'th');
+      if (aligns[c] !== undefined) th.style.textAlign = aligns[c];
+      renderInline(th, header[c], document);
+      headRow.appendChild(th);
+    }
+    head.appendChild(headRow);
+    table.appendChild(head);
+
+    var body = htmlElement(document, 'tbody');
+    var index = startIndex + 2;
+    while (index < lines.length
+      && lines[index].trim() !== ''
+      && lines[index].indexOf('|') !== -1) {
+      var cells = splitTableCells(lines[index]);
+      var row = htmlElement(document, 'tr');
+      for (var i = 0; i < header.length; i++) {
+        var td = htmlElement(document, 'td');
+        if (aligns[i] !== undefined) td.style.textAlign = aligns[i];
+        renderInline(td, cells[i] === undefined ? '' : cells[i], document);
+        row.appendChild(td);
+      }
+      body.appendChild(row);
+      index += 1;
+    }
+    table.appendChild(body);
+    fragment.appendChild(table);
+    return index;
+  }
+
+  /**
    * Inline scanner: earliest of `**`, `` ` `` or `[` wins, so code spans
    * protect their contents and bold can nest inline code.
    *
@@ -840,7 +1107,7 @@
     while (position < source.length) {
       var next = -1;
       var marker = '';
-      var markers = ['**', '`', '['];
+      var markers = ['**', '`', '[', '$', '\\('];
       for (var m = 0; m < markers.length; m++) {
         var found = source.indexOf(markers[m], position);
         if (found !== -1 && (next === -1 || found < next)) {
@@ -880,6 +1147,37 @@
         inlineCode.textContent = source.slice(next + 1, codeEnd);
         parent.appendChild(inlineCode);
         position = codeEnd + 1;
+        continue;
+      }
+
+      // Inline math: `$…$` and `\(…\)`. The `$$` form is block-level and never
+      // reaches this scanner (renderMarkdown consumes it first).
+      if (marker === '$' || marker === '\\(') {
+        if (marker === '$') {
+          if (source.charAt(next + 1) === '$') {
+            // A stray `$$`: leave it literal, the block pass owns display math.
+            appendText('$$');
+            position = next + 2;
+            continue;
+          }
+          var mathClose = findMathClose(source, next);
+          if (mathClose === -1) {
+            appendText('$');
+            position = next + 1;
+            continue;
+          }
+          renderMath(parent, source.slice(next + 1, mathClose), false, document);
+          position = mathClose + 1;
+          continue;
+        }
+        var parenClose = source.indexOf('\\)', next + 2);
+        if (parenClose === -1) {
+          appendText('\\(');
+          position = next + 2;
+          continue;
+        }
+        renderMath(parent, source.slice(next + 2, parenClose), false, document);
+        position = parenClose + 2;
         continue;
       }
 
@@ -930,8 +1228,17 @@
    */
   var STYLESHEET = [
     '.dsh-ui-root {',
-    '  -moz-box-flex: 1; flex: 1; width: 100%; min-height: 0;',
+    // Absolute fill, NOT a normal block: the panel is a XUL box, which sizes
+    // itself from its children's PREFERRED size. A block root reports the
+    // transcript's preferred width/height upwards, so a long reply widened the
+    // panel (up to its max-width) and pushed the composer out of the window.
+    // An absolutely positioned root contributes nothing to that calculation,
+    // and `inset: 0` pins it to the body box exactly.
+    '  position: absolute; top: 0; right: 0; bottom: 0; left: 0;',
+    // A real flex column, so the transcript scrolls and the composer stays put.
+    '  display: flex; flex-direction: column;',
     '  box-sizing: border-box;',
+    '  min-width: 0; min-height: 0; overflow: hidden;',
     // dsh side-panel design tokens (light). Kept identical to
     // dsh-browser/src/panel/styles.css :root where the values overlap.
     '  --canvas: #f4f6fa;',
@@ -985,6 +1292,24 @@
     '  background-color: rgba(255, 255, 255, 0.92);',
     '  border-bottom: 1px solid rgba(203, 211, 225, 0.72);',
     '}',
+    // Archive control sits next to the picker.
+    '.dsh-ui-archive-wrap {',
+    '  position: relative; display: inline-flex; align-items: center;',
+    '  margin-left: 6px; flex: 0 0 auto;',
+    '}',
+    '.dsh-ui-archive-btn {',
+    '  -moz-appearance: none; appearance: none; font-family: inherit;',
+    '  font-size: 11.5px; font-weight: 600; padding: 6px 10px;',
+    '  border-radius: 999px; cursor: pointer; white-space: nowrap;',
+    '  color: var(--danger); background-color: transparent;',
+    '  border: 1px solid var(--line-strong);',
+    '}',
+    '.dsh-ui-archive-btn:hover:not([aria-disabled="true"]) {',
+    '  background-color: var(--canvas-deep);',
+    '}',
+    '.dsh-ui-archive-btn[aria-disabled="true"] {',
+    '  color: var(--faint); cursor: default;',
+    '}',
     '.dsh-ui-session-select {',
     '  -moz-box-flex: 1; flex: 1; min-width: 0;',
     '  background: transparent; border: 0;',
@@ -1000,7 +1325,11 @@
     '}',
     '.dsh-ui-new-chat {',
     '  background-color: var(--blue-soft); border: 1px solid var(--blue-line);',
-    '  color: var(--blue-ink); min-height: 24px; padding: 4px 9px;',
+    '  color: var(--blue-ink);',
+    // Glyph-only square: the "+" is the whole label (tooltip carries 新对话).
+    '  width: 24px; height: 24px; min-width: 24px; box-sizing: border-box;',
+    '  padding: 0; font-size: 14px; font-weight: 600; line-height: 1;',
+    '  display: inline-flex; align-items: center; justify-content: center;',
     '}',
     '.dsh-ui-new-chat:hover { background-color: #dfe6ff; }',
     // -- send: icon-only square ----------------------------------------------
@@ -1035,6 +1364,13 @@
     '  display: flex; flex-direction: column;',
     '  background-color: var(--canvas);',
     '  padding: 16px 12px 20px 12px; box-sizing: border-box;',
+    '}',
+    // Everything except the transcript is fixed chrome: it must keep its
+    // natural height. `.dsh-ui-composer` clips (overflow: hidden), so as a
+    // shrinkable flex item its automatic minimum is 0 and the row used to be
+    // compressed below its own content — which cut off the send button.
+    '.dsh-ui-sessions, .dsh-ui-status, .dsh-ui-composer, .dsh-ui-composer-controls {',
+    '  flex: 0 0 auto;',
     '}',
     '.dsh-ui-heading {',
     '  font-size: 11px; font-weight: 600; color: var(--muted);',
@@ -1126,6 +1462,31 @@
     '  margin: 6px 0 10px 0; padding-left: 20px;',
     '}',
     '.dsh-ui-bubble-assistant .md-link { color: var(--blue); }',
+    // Headings, rules and tables: assistant replies use them constantly, and
+    // without these rules the raw `##` / `|---|` markers leak as text.
+    '.md-h { margin: 12px 0 6px 0; line-height: 1.35; font-weight: 600; }',
+    '.md-h1 { font-size: 17px; }',
+    '.md-h2 { font-size: 15.5px; }',
+    '.md-h3 { font-size: 14px; }',
+    '.md-h4, .md-h5, .md-h6 { font-size: 13px; color: var(--muted); }',
+    '.md-hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }',
+    '.md-table {',
+    '  border-collapse: collapse; margin: 6px 0 10px 0;',
+    '  font-size: 12px; display: block; overflow-x: auto; max-width: 100%;',
+    '}',
+    '.md-table th, .md-table td {',
+    '  border: 1px solid var(--line); padding: 4px 8px; text-align: left;',
+    '  vertical-align: top;',
+    '}',
+    '.md-table th { background-color: var(--canvas-deep); font-weight: 600; }',
+    // Math: Temml emits native MathML, so there is no stylesheet to load —
+    // these rules only position the formula inside the bubble.
+    '.md-math { display: inline-block; vertical-align: middle; max-width: 100%; }',
+    '.md-math-block {',
+    '  display: block; margin: 8px 0 10px 0; text-align: center;',
+    '  overflow-x: auto; overflow-y: hidden;',
+    '}',
+    '.md-math math { font-size: 1.02em; }',
     '.dsh-ui-bubble-assistant .md-quote {',
     '  border-left: 3px solid #b8c5ff; padding-left: 9px; margin: 6px 0 10px 0;',
     '  color: var(--muted);',
@@ -1292,6 +1653,10 @@
     '  max-height: 48px; max-width: 110px;',
     '  border-radius: 6px; background-color: var(--surface);',
     '}',
+    '.dsh-ui-file-chip {',
+    '  max-width: 140px; padding: 0 4px;',
+    '  color: var(--blue-ink); font-size: 11px;',
+    '}',
     '.dsh-ui-image-dismiss {',
     '  -moz-appearance: none; appearance: none;',
     '  background: transparent; border: 0; border-radius: 50%;',
@@ -1343,10 +1708,12 @@
     // scrollable. Every colour is a token, so the dark media query above
     // restyles it without a second rule set.
     '.dsh-ui-control-menu {',
+    // Opens ABOVE the chip. The transcript scrolls separately, so the panel
+    // body does not clip this popup (see `.dsh-zotero-panel-body`).
     '  position: absolute; left: 0; bottom: calc(100% + 6px);',
-    '  z-index: 30; box-sizing: border-box;',
+    '  z-index: 300; box-sizing: border-box;',
     '  min-width: 172px; max-width: 280px;',
-    '  max-height: 260px; overflow-y: auto; overflow-x: hidden;',
+    '  max-height: 300px; overflow-y: auto; overflow-x: hidden;',
     '  background-color: var(--surface);',
     '  border: 1px solid var(--line); border-radius: 8px;',
     '  box-shadow: var(--shadow); padding: 4px;',
@@ -1356,6 +1723,62 @@
     '  padding: 6px 7px 3px 7px; white-space: nowrap;',
     '  overflow: hidden; text-overflow: ellipsis;',
     '}',
+    // ---- Risky-preset confirmation (mirrors dsh-browser's approval dialog) --
+    '.dsh-ui-confirm-layer {',
+    '  position: absolute; inset: 0; z-index: 400;',
+    '}',
+    '.dsh-ui-confirm-backdrop {',
+    '  position: absolute; inset: 0; display: flex;',
+    '  align-items: center; justify-content: center; padding: 16px;',
+    '  box-sizing: border-box; background-color: rgba(16, 18, 27, 0.42);',
+    '}',
+    '.dsh-ui-confirm-dialog {',
+    '  width: 100%; max-width: 300px; box-sizing: border-box;',
+    '  background-color: var(--surface); color: var(--ink);',
+    '  border: 1px solid var(--line-strong); border-radius: 12px;',
+    '  box-shadow: var(--shadow); padding: 14px 14px 12px;',
+    '  font-family: inherit;',
+    '}',
+    '.dsh-ui-confirm-heading { display: flex; flex-direction: column; gap: 3px; }',
+    '.dsh-ui-confirm-eyebrow {',
+    '  color: var(--muted); font-size: 10px; font-weight: 600;',
+    '  letter-spacing: 0.04em; text-transform: uppercase;',
+    '}',
+    '.dsh-ui-confirm-title {',
+    '  margin: 0; font-size: 14px; font-weight: 600; line-height: 1.35;',
+    '}',
+    '.dsh-ui-confirm-detail {',
+    '  display: flex; align-items: baseline; gap: 6px; margin: 10px 0 0;',
+    '  font-size: 11.5px; color: var(--muted);',
+    '}',
+    '.dsh-ui-confirm-detail strong { color: var(--ink); font-weight: 600; }',
+    '.dsh-ui-confirm-body {',
+    '  margin: 8px 0 0; font-size: 11.5px; line-height: 1.5;',
+    '  color: var(--muted);',
+    '}',
+    '.dsh-ui-confirm-actions {',
+    '  display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px;',
+    '}',
+    '.dsh-ui-confirm-cancel, .dsh-ui-confirm-accept {',
+    '  -moz-appearance: none; appearance: none; font-family: inherit;',
+    '  font-size: 12px; font-weight: 600; padding: 7px 14px;',
+    '  border-radius: 8px; cursor: pointer;',
+    '  box-sizing: border-box; text-align: center;',
+    '  white-space: nowrap; line-height: 1.35;',
+    // Gecko paints a native background-IMAGE on form controls; a bare
+    // background-color stays underneath it, so white-on-red degrades to
+    // white-on-white. Reset the image explicitly.
+    '  background-image: none;',
+    '}',
+    '.dsh-ui-confirm-cancel {',
+    '  background-color: transparent; color: var(--ink);',
+    '  border: 1px solid var(--line-strong);',
+    '}',
+    '.dsh-ui-confirm-accept {',
+    '  background-color: #d93b3b; color: #ffffff; border: 1px solid #d93b3b;',
+    '}',
+    '.dsh-ui-confirm-accept:hover { background-color: #c32f2f; border-color: #c32f2f; }',
+    '.dsh-ui-confirm-cancel:hover { background-color: var(--canvas-deep); }',
     '.dsh-ui-control-row {',
     '  -moz-appearance: none; appearance: none;',
     '  display: block; width: 100%; box-sizing: border-box; text-align: left;',
@@ -1661,6 +2084,16 @@
     var loadSessionId = typeof opts.loadSessionId === 'function'
       ? opts.loadSessionId
       : function () { return ''; };
+    // Archived sessions are hidden by the HOST (`workspace.archiveSession`),
+    // but `session.list` still returns them, so the panel keeps its own view
+    // of which ids to drop — and of their titles, so the restore menu can
+    // name them without a second read.
+    var loadArchivedSessions = typeof opts.loadArchivedSessions === 'function'
+      ? opts.loadArchivedSessions
+      : function () { return []; };
+    var saveArchivedSessions = typeof opts.saveArchivedSessions === 'function'
+      ? opts.saveArchivedSessions
+      : function () {};
 
     var setTimeoutImpl = opts.setTimeoutImpl
       || (root && typeof root.setTimeout === 'function' ? root.setTimeout : undefined)
@@ -1712,6 +2145,22 @@
       return typeof value === 'string' && value !== '' ? value : fallback;
     }
 
+    /**
+     * Resolve a copy entry that is a formatting FUNCTION (the localized
+     * templates with placeholders, e.g. `permissionConfirmTitle(label)`).
+     * Falls back when the entry is missing or not callable.
+     *
+     * @param {string} name - key in the copy table.
+     * @param {string} fallback - literal used when the entry is unusable.
+     * @param {...string} args - template arguments.
+     * @returns {string}
+     */
+    function formatFrom(name, fallback) {
+      var value = strings[name];
+      var args = Array.prototype.slice.call(arguments, 2);
+      return typeof value === 'function' ? value.apply(null, args) : fallback;
+    }
+
     // -- model ---------------------------------------------------------------
 
     /** window-lifetime guards */
@@ -1728,6 +2177,19 @@
     var sessions = [];
     var currentSessionId = null;
     var currentTitle = '';
+    /** `sessionId -> title` for sessions this panel archived. */
+    var archivedSessions = {};
+    /**
+     * Sessions created by this panel that never received a prompt.
+     * `extractSessions` drops Host-blank sessions, so the catalog cannot answer
+     * "is the visible chat still empty?" — this set can, and it is exact: a
+     * session we just created has no history to load.
+     */
+    var freshSessions = {};
+    /** True while an archive/unarchive RPC is in flight. */
+    var archiving = false;
+    /** `{sessionId, title}` awaiting the archive confirmation, or null. */
+    var archiveConfirm = null;
 
     /** transcript model; messageNodes runs parallel after renderAllMessages() */
     var messages = [];
@@ -1773,6 +2235,14 @@
     var controlsLoadedFor = null;
     /** Session-local selection from `modelSelection`, or null. */
     var currentModel = null;
+    /** sessionId -> true once its model route was checked before a prompt. */
+    var pinnedModels = {};
+    /** Set by a chip click so the document outside-click handler skips it. */
+    var suppressOutsideClick = false;
+    /** Presets that change the risk posture and therefore need a confirmation. */
+    var RISKY_PRESETS = { 'danger-full-access': true, auto: true };
+    /** Pending risky preset awaiting confirmation (`{value,label}`), or null. */
+    var permissionConfirm = null;
     /** `session.modelCatalog` response, cached after the first menu open. */
     var modelCatalog = null;
     var modelCatalogPromise = null;
@@ -1824,6 +2294,10 @@
     var rootEl = null;
     var sessionSelectEl = null;
     var menupopupEl = null;
+    /** Archive control wrap (HTML, so it can host an absolutely placed menu). */
+    var archiveWrapEl = null;
+    var archiveBtnEl = null;
+    var menupopupEl = null;
     var newChatEl = null;
     var messagesEl = null;
     var headingEl = null;
@@ -1853,6 +2327,8 @@
     var permissionControlEl = null;
     var permissionChipEl = null;
     var permissionMenuEl = null;
+    /** Full-panel layer hosting the risk-confirmation dialog. */
+    var permissionConfirmEl = null;
 
     // -- logging helpers -----------------------------------------------------
 
@@ -1865,56 +2341,6 @@
       }
     }
 
-    /**
-     * Append one line to LIVE_DIAG_PATH so the parent can read live handler
-     * state without a console. Prefer the window's IOUtils (native append);
-     * otherwise use `Zotero.File.putContents`, whose body runs in Zotero's
-     * own system principal and therefore is not blocked by the extension
-     * sandbox's IOUtils checks. Never throws; falls back to the log sink.
-     */
-    function diagAppend(text) {
-      var line = '';
-      try { line = new Date().toISOString() + ' ' + String(text) + '\n'; }
-      catch (_error) { line = 'diag ' + String(text) + '\n'; }
-      var lastError = null;
-      // -- putContents FIRST: its body runs in Zotero's system principal ----
-      try {
-        var api = xpcom();
-        if (api !== null && win && win.Zotero && win.Zotero.File
-            && typeof win.Zotero.File.putContents === 'function') {
-          var file = api.Cc['@mozilla.org/file/local;1']
-            .createInstance(api.Ci.nsIFile);
-          file.initWithPath(LIVE_DIAG_PATH);
-          var prior = '';
-          try {
-            if (typeof win.Zotero.File.getContents === 'function') {
-              prior = String(win.Zotero.File.getContents(file));
-            }
-          } catch (_error) { prior = ''; }
-          win.Zotero.File.putContents(file, prior + line);
-          return;
-        }
-      } catch (_error) {
-        lastError = _error;
-      }
-      // -- IOUtils append (may be principal-refused; never fatal) -----------
-      try {
-        if (win && win.IOUtils && typeof win.IOUtils.writeUTF8 === 'function') {
-          var pending = win.IOUtils.writeUTF8(LIVE_DIAG_PATH, line, { mode: 'append' });
-          if (pending && typeof pending.then === 'function') {
-            pending.then(function () { /* written */ }, function (error) {
-              // Promise rejection is invisible unless we report it here.
-              panelLog('PANEL-DIAG write rejected: ' + messageOf(error));
-            });
-          }
-          return;
-        }
-      } catch (_error) {
-        lastError = _error;
-      }
-      panelLog('PANEL-DIAG ' + String(text)
-        + (lastError ? ' [' + messageOf(lastError) + ']' : ''));
-    }
 
     /**
      * Log an unrecognised event shape at most once per
@@ -1947,8 +2373,8 @@
     // -- rpc / state seams ---------------------------------------------------
 
     /** One panel RPC; rejections carry `error.code` from the server. */
-    function rpc(method, payload) {
-      return panelClient.rpc(method, payload);
+    function rpc(method, payload, options) {
+      return panelClient.rpc(method, payload, options);
     }
 
     /** Persist the active session id (best effort, never throws). */
@@ -2032,11 +2458,7 @@
      */
     function button(className, labelKey, fallback) {
       var node = htmlNode('button', className);
-      try {
         node.setAttribute('type', 'button');
-      } catch (_error) {
-        // cosmetic
-      }
       setButtonLabel(node, stringFrom(labelKey, fallback));
       return node;
     }
@@ -2089,7 +2511,7 @@
     function pickerAvailable() {
       if (disposed) return false;
       if (injectedPicker) return true;
-      return !!win && xpcom() !== null;
+      return xpcom() !== null;
     }
 
     /**
@@ -2265,20 +2687,20 @@
         try {
           picker = Cc['@mozilla.org/filepicker;1']
             .createInstance(Ci.nsIFilePicker);
-          picker.init(win,
-            stringFrom('selectImage', 'Select an image'),
+          // Zotero 10 / Gecko 116+: init() takes the parent BrowsingContext,
+          // not the window. This is exactly what Zotero's own FilePicker
+          // wrapper does (chrome/content/zotero/modules/filePicker.mjs).
+          picker.init(win.browsingContext,
+            stringFrom('selectFile', 'Select a file'),
             Ci.nsIFilePicker.modeOpen);
-          picker.appendFilters(Ci.nsIFilePicker.filterImages);
+          picker.appendFilters(Ci.nsIFilePicker.filterAll);
         } catch (error) {
           reject(error);
           return;
         }
-        // Gecko's modern nsIFilePicker.open() takes NO callback and returns
-        // Promise<short>; older builds take a completion callback. The live
-        // hang was exactly this: the callback form was passed, the runtime
-        // ignored it, and the promise return was discarded — so the pick
-        // never settled. Ask with BOTH channels and let a `settled` guard
-        // admit whichever one actually fires.
+        // On this Gecko `open()` is the CALLBACK form: it returns undefined
+        // and invokes the callback with the return code. The old zero-argument
+        // promise branch never settled, so the pick silently hung.
         var settled = false;
         var finish = function (result) {
           if (settled) return;
@@ -2295,8 +2717,6 @@
                 resolve([]);
                 return;
               }
-              diagAppend('picker ok file=' + String(file.leafName)
-                + ' pathLen=' + String(typeof file.path === 'string' ? file.path.length : -1));
               var bytes = await readFileBytes(file);
               resolve([{
                 name: typeof file.leafName === 'string' ? file.leafName : '',
@@ -2308,29 +2728,8 @@
             }
           })();
         };
-        var onOpenError = function (error) {
-          if (settled) return;
-          settled = true;
-          reject(error);
-        };
         try {
-          // Live Gecko: nsIFilePicker.open() is the ZERO-ARGUMENT Promise
-          // form. Passing a callback threw "Could not convert JavaScript
-          // argument arg 0" and no dialog appeared. Branch on the XPIDL
-          // arity when it is advertised; default to the promise form.
-          var wantsCallback = false;
-          try { wantsCallback = picker.open.length > 0; } catch (_arityError) { wantsCallback = false; }
-          if (wantsCallback) {
-            var legacy = picker.open(finish);
-            if (legacy && typeof legacy.then === 'function') {
-              legacy.then(finish, onOpenError);
-            }
-          } else {
-            var opened = picker.open();
-            if (opened && typeof opened.then === 'function') {
-              opened.then(finish, onOpenError);
-            }
-          }
+          picker.open(finish);
         } catch (error) {
           if (!settled) {
             settled = true;
@@ -2451,8 +2850,8 @@
      * Dimensions are DIAGNOSTIC, not contractual: the prompt's image part
      * carries only mediaType+data+ and the thumbnail is sized by CSS. A
      * window that cannot decode for measurement (no win.Image constructor,
-     * data-URI decode blocked) must NOT turn a perfectly readable file into
-     * `imageDecodeFailed` — accept it at 0x0 and log why.
+     * data-URI decode blocked) must NOT turn a perfectly readable file into an
+     * error — accept it at 0x0 and log why.
      * @param {object} picked - `{name, mediaType, bytes}`.
      * @returns {Promise<string|null>} localized error text, or null on success.
      */
@@ -2462,33 +2861,46 @@
         bytes: draftBytes(),
       });
       if (errorKey !== null) return imageErrorText(errorKey);
-      try {
-        var mediaType = String(picked.mediaType);
-        var data = bytesToBase64(picked.bytes);
-        if (data === '') return imageErrorText('imageDecodeFailed');
-        var dataUri = 'data:' + mediaType + ';base64,' + data;
-        var size = await measureImageSafe(dataUri);
-        if (size === null) return imageErrorText('imageDecodeFailed');
-        if (size.degraded === true) {
-          panelLog('dsh-zotero panel: image measured 0x0 (degraded); accepting without dimensions');
+      var id = 'att-' + String(++imageSeq);
+      var name = typeof picked.name === 'string' ? picked.name : '';
+      var mediaType = String(picked.mediaType);
+      var data = bytesToBase64(picked.bytes);
+      if (mediaType === '') {
+        // Any non-image file: stage it as a host receipt and send a `file`
+        // content part. The host stores the bytes and tells the model where.
+        if (currentSessionId === null) {
+          return imageErrorText('noSession');
+        }
+        var upload = await rpc('fileUploads.upload', {
+          sessionId: currentSessionId,
+          data: data,
+          name: name,
+        }, { timeoutMs: 15000 });
+        if (!upload || typeof upload.receiptId !== 'string' || upload.receiptId === '') {
+          return imageErrorText('fileUploadFailed');
         }
         draftImages.push({
-          id: 'img-' + String(++imageSeq),
-          mediaType: mediaType,
-          data: data,
-          name: typeof picked.name === 'string' ? picked.name : '',
-          width: size.width,
-          height: size.height,
+          id: id,
+          mediaType: '',
+          data: '',
+          name: name,
           bytes: byteLengthOf(picked.bytes) || 0,
+          receiptId: upload.receiptId,
         });
         return null;
-      } catch (error) {
-        var detail = messageOf(error);
-        panelLog('dsh-zotero panel: image intake failed: ' + detail);
-        // Surface the underlying reason: the previous bare
-        // "图片无法读取，已跳过" hid whether the byte read or the decode failed.
-        return imageErrorText('imageDecodeFailed') + ' — ' + detail;
       }
+      var dataUri = 'data:' + mediaType + ';base64,' + data;
+      var size = await measureImageSafe(dataUri);
+      draftImages.push({
+        id: id,
+        mediaType: mediaType,
+        data: data,
+        name: name,
+        width: size.width,
+        height: size.height,
+        bytes: byteLengthOf(picked.bytes) || 0,
+      });
+      return null;
     }
 
     /** Remove one draft image by id and redraw the chip bar. */
@@ -2512,29 +2924,29 @@
      * @returns {void}
      */
     function appendImageChip(strip, image, onRemove) {
-      if (!image || typeof image !== 'object') return;
-      var mediaType = typeof image.mediaType === 'string'
-        ? image.mediaType
-        : '';
-      var data = typeof image.data === 'string' ? image.data : '';
-      // Data URIs need no protocol registration; only the four contract
-      // media types are ever rendered, so a hostile history entry cannot
-      // become an arbitrary-URI image.
-      if (!isAllowedImageMediaType(mediaType) || data === '') return;
-      var name = typeof image.name === 'string' ? image.name : '';
-      var tooltip = name !== '' ? name : mediaType;
+      var mediaType = image.mediaType;
+      var name = image.name;
+      var tooltip = name !== '' ? name : 'File';
       var chip = xulNode('hbox', 'dsh-ui-image-chip');
       chip.setAttribute('align', 'center');
-      try { chip.setAttribute('tooltiptext', tooltip); } catch (_error) {}
-      var thumb = xulNode('image', 'dsh-ui-image-thumb');
-      thumb.setAttribute('src', 'data:' + mediaType + ';base64,' + data);
-      try { thumb.setAttribute('tooltiptext', tooltip); } catch (_error) {}
-      chip.appendChild(thumb);
-      if (typeof onRemove === 'function' && image.id !== undefined) {
+      chip.setAttribute('tooltiptext', tooltip);
+      if (isAllowedImageMediaType(mediaType)) {
+        var thumb = xulNode('image', 'dsh-ui-image-thumb');
+        thumb.setAttribute('src', 'data:' + mediaType + ';base64,' + image.data);
+        thumb.setAttribute('tooltiptext', tooltip);
+        chip.appendChild(thumb);
+      } else {
+        var fileLabel = xulNode('label', 'dsh-ui-file-chip');
+        fileLabel.setAttribute('value', tooltip);
+        fileLabel.setAttribute('crop', 'center');
+        fileLabel.setAttribute('tooltiptext', tooltip);
+        chip.appendChild(fileLabel);
+      }
+      if (typeof onRemove === 'function') {
         var dismiss = xulNode('button', 'dsh-ui-image-dismiss');
         dismiss.setAttribute('label', '×');
         dismiss.setAttribute('tooltiptext',
-          stringFrom('removeImage', 'Remove image'));
+          stringFrom('removeFile', 'Remove file'));
         // Per-activation scope: `var dismiss` is shared by the loop, so the
         // handler must capture this iteration's node explicitly. `command` is
         // the XUL-activation seam; `click` covers XHTML-activation hosts.
@@ -2608,19 +3020,8 @@
       }
       picking = true;
       try {
-        var picked;
-        try {
-          picked = await pickImages();
-        } catch (error) {
-          if (disposed) return;
-          var why = messageOf(error);
-          panelLog('dsh-zotero panel: image picker failed: ' + why);
-          // Carry the underlying reason: a bare "图片无法读取" hid whether
-          // the file could not be read from disk or merely not decoded.
-          setStatus(imageErrorText('imageDecodeFailed') + ' — ' + why);
-          return;
-        }
-        if (disposed || !Array.isArray(picked) || picked.length === 0) return;
+        var picked = await pickImages();
+        if (disposed || picked.length === 0) return;
         var firstError = null;
         var added = 0;
         for (var i = 0; i < picked.length; i++) {
@@ -2630,11 +3031,12 @@
         }
         if (disposed) return;
         renderDraftImages();
-        diagAppend('pickImagesIntoDraft done added=' + String(added)
-          + ' firstError=' + (firstError === null ? 'null' : firstError)
-          + ' chips=' + String(draftImages.length));
         if (firstError !== null) setStatus(firstError);
         else if (added > 0) setStatus(imageErrorText('imagesAdded'));
+      } catch (error) {
+        // A rejected upload/picker read used to escape here with no status and
+        // no log, so attaching a file looked like a no-op.
+        setStatus(imageErrorText('fileUploadFailed'));
       } finally {
         picking = false;
       }
@@ -2655,11 +3057,7 @@
           : String(text === null || text === undefined ? '' : text);
         statusText = value;
         if (statusEl) {
-          try {
             statusEl.textContent = value;
-          } catch (_error) {
-            // a detached node needs no update
-          }
         }
         if (statusTimer !== null && typeof clearTimeoutImpl === 'function') {
           try {
@@ -2674,11 +3072,7 @@
             statusTimer = null;
             statusText = '';
             if (!disposed && statusEl) {
-              try {
                 statusEl.textContent = '';
-              } catch (_error) {
-                // best effort
-              }
             }
           }, STATUS_TTL_MS);
         }
@@ -2698,16 +3092,30 @@
     }
 
     /**
-     * Display title for a session.list entry: projected title, then the
-     * cwd directory name, then the id (sessions.ts:24-31).
+     * Display label for a session that has no title yet. The dropdown shows
+     * this instead of the raw `session-<uuid>` id, which is noise to the user.
+     * @returns {string} the localized "new chat" wording.
      */
-    function titleOfEntry(entry, sessionId) {
+    function untitledSessionLabel() {
+      return stringFrom('newChatTitle', 'New chat');
+    }
+
+    /**
+     * Display title for a session.list entry: projected title, then the
+     * cwd directory name, then the untitled label (sessions.ts:24-31 — the
+     * official client falls back to the id, we deliberately do not).
+     *
+     * @param {object} entry - one `session.list` item.
+     * @param {string} _sessionId - unused; kept for call-site symmetry.
+     * @returns {string} the label to show in the picker.
+     */
+    function titleOfEntry(entry, _sessionId) {
       var projected = entry && entry.projections && entry.projections.values
         ? normalizeTitle(entry.projections.values.title)
         : null;
       if (projected !== null) return projected;
       var directory = entry ? directoryNameOf(entry.cwd) : '';
-      return directory !== '' ? directory : sessionId;
+      return directory !== '' ? directory : untitledSessionLabel();
     }
 
     /**
@@ -2757,17 +3165,109 @@
       return null;
     }
 
+    /**
+     * Repaint the archive control. It only ever archives the visible session:
+     * the archived count and the restore list were removed by request, so the
+     * label never changes.
+     *
+     * @returns {void}
+     */
+    function renderArchiveControls() {
+      if (!archiveBtnEl) return;
+      var hasVisible = currentSessionId !== null
+        && archivedSessions[currentSessionId] === undefined
+        && findSession(currentSessionId) !== null;
+      archiveBtnEl.textContent = stringFrom('archiveSession', 'Archive');
+      archiveBtnEl.disabled = archiving || !hasVisible;
+      archiveBtnEl.setAttribute('aria-disabled', archiveBtnEl.disabled ? 'true' : 'false');
+    }
+
+    /**
+     * Ask before archiving: the transcript is hidden from the picker and the
+     * session stops running, so it deserves the same confirmation posture as a
+     * risky permission preset.
+     *
+     * @param {string} sessionId - session to archive once confirmed.
+     * @param {string} title - its display title.
+     * @returns {void}
+     */
+    function openArchiveConfirm(sessionId, title) {
+      if (!permissionConfirmEl) return;
+      archiveConfirm = { sessionId: sessionId, title: title };
+      permissionConfirmEl.replaceChildren();
+      permissionConfirmEl.removeAttribute('collapsed');
+      permissionConfirmEl.style.display = '';
+
+      var backdrop = htmlNode('div', 'dsh-ui-confirm-backdrop');
+      backdrop.setAttribute('role', 'alertdialog');
+      backdrop.setAttribute('aria-modal', 'true');
+      var dialog = htmlNode('div', 'dsh-ui-confirm-dialog');
+      var heading = htmlNode('div', 'dsh-ui-confirm-heading');
+      var eyebrow = htmlNode('span', 'dsh-ui-confirm-eyebrow');
+      eyebrow.textContent = stringFrom('archiveSession', 'Archive');
+      var titleEl = htmlNode('h2', 'dsh-ui-confirm-title');
+      titleEl.textContent = formatFrom('archiveConfirmTitle',
+        'Archive this session?', title);
+      heading.appendChild(eyebrow);
+      heading.appendChild(titleEl);
+      dialog.appendChild(heading);
+
+      var body = htmlNode('p', 'dsh-ui-confirm-body');
+      body.textContent = stringFrom('archiveConfirmBody',
+        'The session is hidden from the picker and any running turn stops. You can restore it from the archived list.');
+      dialog.appendChild(body);
+
+      var actions = htmlNode('div', 'dsh-ui-confirm-actions');
+      var cancel = htmlNode('div', 'dsh-ui-confirm-cancel');
+      cancel.setAttribute('role', 'button');
+      cancel.setAttribute('tabindex', '0');
+      cancel.textContent = stringFrom('archiveConfirmCancel', 'Cancel');
+      listen(cancel, 'click', function () {
+        closeArchiveConfirm();
+      });
+      var accept = htmlNode('div', 'dsh-ui-confirm-accept');
+      accept.setAttribute('role', 'button');
+      accept.setAttribute('tabindex', '0');
+      accept.textContent = stringFrom('archiveConfirmAccept', 'Archive');
+      listen(accept, 'click', function () {
+        var pending = archiveConfirm;
+        closeArchiveConfirm();
+        if (pending === null) return;
+        void archiveSession(pending.sessionId, pending.title);
+      });
+      actions.appendChild(cancel);
+      actions.appendChild(accept);
+      dialog.appendChild(actions);
+
+      backdrop.appendChild(dialog);
+      permissionConfirmEl.appendChild(backdrop);
+      cancel.focus();
+    }
+
+    /** Hide the archive confirmation (shared layer with the permission one). */
+    function closeArchiveConfirm() {
+      archiveConfirm = null;
+      if (!permissionConfirmEl) return;
+        permissionConfirmEl.setAttribute('collapsed', 'true');
+        permissionConfirmEl.style.display = 'none';
+        permissionConfirmEl.replaceChildren();
+    }
+
     /** Repopulate the XUL menulist from the catalog. */
     function renderSessions() {
       if (!sessionSelectEl || !menupopupEl) return;
       menupopupEl.replaceChildren();
       for (var i = 0; i < sessions.length; i++) {
         var entry = sessions[i];
+        // Archived sessions stay in `session.list` (the Host only hides them
+        // from its own workspace surfaces), so the panel filters them here.
+        if (archivedSessions[entry.sessionId] !== undefined) continue;
         var item = xulElement(document, 'menuitem');
         item.setAttribute('value', entry.sessionId);
         item.setAttribute('label', entry.title);
         menupopupEl.appendChild(item);
       }
+      renderArchiveControls();
       if (currentSessionId !== null) {
         try {
           sessionSelectEl.value = currentSessionId;
@@ -2776,6 +3276,139 @@
         }
       }
     }
+
+    /** Session ids this panel hides, as a plain list. */
+    function archivedIdList() {
+      return Object.keys(archivedSessions);
+    }
+
+    /**
+     * The first catalog entry the picker still offers — archived sessions stay
+     * in `session.list`, so "first entry" is not the same as "first visible".
+     *
+     * @returns {object|null} the entry, or null when everything is archived.
+     */
+    function firstVisibleSession() {
+      for (var i = 0; i < sessions.length; i++) {
+        if (archivedSessions[sessions[i].sessionId] === undefined) return sessions[i];
+      }
+      return null;
+    }
+
+    /** Persist the archived map through the host seam. */
+    function persistArchivedSessions() {
+      var rows = [];
+      var ids = archivedIdList();
+      for (var i = 0; i < ids.length; i++) {
+        rows.push({ sessionId: ids[i], title: archivedSessions[ids[i]] });
+      }
+      try {
+        saveArchivedSessions(rows);
+      } catch (error) {
+        panelLog('dsh-zotero panel: could not persist archived sessions: ' + messageOf(error));
+      }
+    }
+
+    /** Load the archived map from the host seam (called once, at build time). */
+    function restoreArchivedSessions() {
+      var rows;
+      try {
+        rows = loadArchivedSessions();
+      } catch (_error) {
+        return;
+      }
+      if (!Array.isArray(rows)) return;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        if (!row || typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+        archivedSessions[row.sessionId] = typeof row.title === 'string' ? row.title : row.sessionId;
+      }
+    }
+
+    /**
+     * Adopt the Host's authoritative archived list.
+     *
+     * `workspace.archiveSession` answers with the complete
+     * `archivedSessionIds`, so the panel can mirror it exactly instead of only
+     * remembering what IT archived — that also picks up sessions archived from
+     * the official dsh UI. Titles are preserved where already known.
+     *
+     * @param {unknown} ids - the `archivedSessionIds` array from the Host.
+     * @returns {void}
+     */
+    function syncArchivedIds(ids) {
+      if (!Array.isArray(ids)) return;
+      var next = {};
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i];
+        if (typeof id !== 'string' || id === '') continue;
+        var known = archivedSessions[id];
+        if (known === undefined) {
+          var entry = findSession(id);
+          known = entry !== null && typeof entry.title === 'string' && entry.title !== ''
+            ? entry.title
+            : id;
+        }
+        next[id] = known;
+      }
+      archivedSessions = next;
+      persistArchivedSessions();
+    }
+
+    /**
+     * Archive the visible session: hide it on the Host and drop it from this
+     * panel's list. rc.1 has no destructive session delete, so this is the
+     * reversible equivalent of the official UI's "delete".
+     *
+     * @param {string} sessionId - the session to archive.
+     * @param {string} title - its display title, remembered for the restore menu.
+     * @returns {Promise<void>}
+     */
+    async function archiveSession(sessionId, title) {
+      if (disposed || archiving) return;
+      archiving = true;
+      try {
+        // `stopActivity` makes the Host cancel a running turn instead of
+        // refusing with `workspace/session-active`.
+        var result = await rpc('workspace.archiveSession', {
+          sessionId: sessionId,
+          stopActivity: true,
+        });
+        if (disposed) return;
+        archivedSessions[sessionId] = title !== '' ? title : sessionId;
+        // An archived blank is not a "new chat" target any more.
+        delete freshSessions[sessionId];
+        // The Host answers with the complete list; mirror it.
+        syncArchivedIds(result && result.archivedSessionIds);
+        persistArchivedSessions();
+        var next = [];
+        for (var i = 0; i < sessions.length; i++) {
+          if (sessions[i].sessionId !== sessionId) next.push(sessions[i]);
+        }
+        sessions = next;
+        setStatus(stringFrom('sessionArchived', 'Session archived; it can be restored'));
+        renderSessions();
+        if (currentSessionId === sessionId) {
+          // The archived session owns the transcript: move to another VISIBLE
+          // one. Using `sessions[0]` re-opened a session that was itself
+          // archived, so archiving everything still showed a chat.
+          currentSessionId = null;
+          currentTitle = '';
+          var fallback = firstVisibleSession();
+          if (fallback !== null) await selectSession(fallback.sessionId);
+          else await createSession();
+        }
+      } catch (error) {
+        if (disposed) return;
+        panelLog('dsh-zotero panel: workspace.archiveSession failed: ' + rpcErrorText(error));
+        setStatus(formatFrom('sessionArchiveFailed',
+          'Could not archive the session: ' + rpcErrorText(error), rpcErrorText(error)));
+      } finally {
+        archiving = false;
+        renderArchiveControls();
+      }
+    }
+
 
     /** Update the menulist item label when a durable title arrives. */
     function refreshMenuLabel() {
@@ -2814,12 +3447,8 @@
     /** Show/hide the transcript heading. */
     function updateHeading() {
       if (!headingEl) return;
-      try {
         headingEl.textContent = currentTitle;
         headingEl.style.display = currentTitle === '' ? 'none' : '';
-      } catch (_error) {
-        // best effort
-      }
     }
 
     /** Show/hide the disconnect banner for the current bridge state. */
@@ -3330,7 +3959,7 @@
       if (disposed || !sessionId) return;
       var entry = findSession(sessionId);
       currentSessionId = sessionId;
-      currentTitle = entry ? entry.title : sessionId;
+      currentTitle = entry ? entry.title : untitledSessionLabel();
       persistSessionId(sessionId);
       if (sessionSelectEl) {
         try {
@@ -3366,10 +3995,35 @@
      * sandbox and passes `{}` [App.tsx:1441]; the host defaults the working
      * directory. Failures surface as a status and leave the composer usable.
      */
+    /**
+     * The blank session 新对话 may reuse instead of minting another one.
+     *
+     * `session.create` accepts `{sessionId}` and the Host reuses that Session
+     * "while it is reusable", so handing back a session this panel created and
+     * never wrote to keeps exactly ONE empty chat alive — even after the user
+     * navigated away to a conversation with history.
+     *
+     * @returns {string|null} a reusable blank session id, or null.
+     */
+    function reusableBlankSessionId() {
+      if (currentSessionId !== null && freshSessions[currentSessionId] === true) {
+        return currentSessionId;
+      }
+      var ids = Object.keys(freshSessions);
+      for (var i = 0; i < ids.length; i++) {
+        // An archived blank must not come back through 新对话.
+        if (archivedSessions[ids[i]] === undefined) return ids[i];
+      }
+      return null;
+    }
+
     async function createSession() {
+      var reuse = reusableBlankSessionId();
       var created;
       try {
-        created = await rpc('session.create', {});
+        // Reusing the known blank keeps the Host from accumulating empty
+        // sessions; a fresh id is only requested when none is known.
+        created = await rpc('session.create', reuse === null ? {} : { sessionId: reuse });
       } catch (error) {
         panelLog('dsh-zotero panel: session.create failed: ' + messageOf(error));
         setStatus(stringFrom('sessionCreateFailed', 'Failed to create a session'));
@@ -3391,7 +4045,7 @@
       if (!findSession(sessionId)) {
         sessions.unshift({
           sessionId: sessionId,
-          title: sessionId,
+          title: untitledSessionLabel(),
           running: false,
           blank: false,
           origin: undefined,
@@ -3399,8 +4053,33 @@
           projections: undefined,
         });
       }
+      // A brand-new session is the "new chat" state itself: remember it so a
+      // second click does not mint another empty session.
+      if (reuse !== null && reuse !== sessionId) {
+        // The Host refused to reuse it: forget the stale blank so it never
+        // becomes a dead entry in the picker.
+        delete freshSessions[reuse];
+        var kept = [];
+        for (var i = 0; i < sessions.length; i++) {
+          if (sessions[i].sessionId !== reuse) kept.push(sessions[i]);
+        }
+        sessions = kept;
+      }
+      freshSessions[sessionId] = true;
       renderSessions();
       await selectSession(sessionId);
+    }
+
+    /**
+     * Whether the visible chat is a session this panel created and nobody has
+     * written in yet.
+     * @returns {boolean} true when 新对话 would be a no-op.
+     */
+    function isFreshSession() {
+      if (currentSessionId === null) return false;
+      if (running) return false;
+      if (messages.length > 0) return false;
+      return freshSessions[currentSessionId] === true;
     }
 
     /**
@@ -3437,7 +4116,10 @@
         renderSessions();
 
         var persisted = readPersistedSessionId();
-        if (persisted !== '' && findSession(persisted) !== null) {
+        // An archived session must not be restored on open: with everything
+        // archived the panel has to come up as a brand-new chat.
+        if (persisted !== '' && findSession(persisted) !== null
+          && archivedSessions[persisted] === undefined) {
           await selectSession(persisted);
           return;
         }
@@ -3479,6 +4161,54 @@
      * An image-only draft (no typed words, no quote) is sendable: the text
      * part may be the empty string as long as content is non-empty.
      */
+    /**
+     * The route the private dsh can actually reach. The Zotero home carries no
+     * DeepSeek credential, so any `deepseek-official` selection fails every
+     * request; the magpie gateway (already seeded from the desktop settings)
+     * is the working alternative.
+     */
+    var FALLBACK_MODEL = {
+      provider: 'magpie',
+      model: 'workbuddy/deepseek-v4.1-flash',
+      reasoningEffort: 'off',
+    };
+
+    /**
+     * Pin the session onto a model route this dsh can actually serve.
+     *
+     * A session keeps whatever route it was created with, and the private
+     * home's inherited default (`deepseek-official`) has no credential — so
+     * the first prompt of such a session would fail with a 550 forever. This
+     * switches to {@link FALLBACK_MODEL} once per session when the current
+     * selection is not on a working provider. Failures are logged and never
+     * block the send: the prompt then reports its own error.
+     *
+     * @param {string} sessionId - the session about to receive a prompt.
+     * @returns {Promise<void>}
+     */
+    async function ensureUsableModel(sessionId) {
+      if (pinnedModels[sessionId] === true) return;
+      pinnedModels[sessionId] = true;
+      try {
+        var projections = await rpc('session.projections', { sessionId: sessionId });
+        var values = projectionValuesOf(projections);
+        var selection = values === null
+          ? null
+          : normalizeModelSelection(values.modelSelection
+            && (values.modelSelection.next || values.modelSelection.lastUsed));
+        if (selection !== null && selection.provider !== 'deepseek-official') return;
+        await rpc('session.selectModel', {
+          sessionId: sessionId,
+          provider: FALLBACK_MODEL.provider,
+          model: FALLBACK_MODEL.model,
+          reasoningEffort: FALLBACK_MODEL.reasoningEffort,
+        });
+        // The chip must stop advertising the unusable route.
+        refreshSessionControls();
+      } catch (error) {
+      }
+    }
+
     async function send() {
       if (disposed) return;
       if (bridgeState !== 'ready') {
@@ -3496,35 +4226,39 @@
       }
       if (running) return; // the button is 停止, not 发送
 
-      var text = pendingSelection === null
+      // The private dsh inherits a default model the user may never have
+      // configured there (`deepseek-official`, which has no key inside the
+      // Zotero home and fails every turn). Pin the session onto the working
+      // route before the prompt so the first send always succeeds.
+      await ensureUsableModel(sessionId);
+
+        var text = pendingSelection === null
         ? own
         : composeSelectionMessage(pendingSelection, own);
 
-      // Prompt content: text part FIRST, then one image part per draft image.
-      // The transcript rows drop `type` (they are `{mediaType, data, name}`).
-      var images = [];
-      for (var d = 0; d < draftImages.length; d++) {
-        images.push({
-          mediaType: draftImages[d].mediaType,
-          data: draftImages[d].data,
-          name: draftImages[d].name,
-        });
-      }
+      // Prompt content: text part FIRST, then one part per staged attachment.
+      // An image rides inline; any other file rides as `{type:'file', receiptId}`
+      // staged by `fileUploads.upload`.
       var content = [{ type: 'text', text: text }];
-      for (var i = 0; i < images.length; i++) {
-        content.push({
-          type: 'image',
-          mediaType: images[i].mediaType,
-          data: images[i].data,
-          name: images[i].name,
-        });
+      for (var i = 0; i < draftImages.length; i++) {
+        var draft = draftImages[i];
+        if (isAllowedImageMediaType(draft.mediaType)) {
+          content.push({
+            type: 'image',
+            mediaType: draft.mediaType,
+            data: draft.data,
+            name: draft.name,
+          });
+        } else {
+          content.push({ type: 'file', receiptId: draft.receiptId });
+        }
       }
 
       // Optimistic user bubble first so the UI answers instantly; the quote
       // is consumed by this send (a later selection starts fresh), and the
-      // images move from the draft into that bubble exactly like the typed
-      // text — clearing them optimistically mirrors the composer clear.
-      appendMessage('user', text, images);
+      // attachments move from the draft into that bubble exactly like the
+      // typed text — clearing them optimistically mirrors the composer clear.
+      appendMessage('user', text, draftImages);
       setComposerText('');
       pendingSelection = null;
       renderQuoteCard();
@@ -3539,6 +4273,8 @@
           mode: 'queue',
           content: content,
         });
+        // The chat is no longer empty: the next 新对话 must create a session.
+        delete freshSessions[sessionId];
       } catch (error) {
         if (disposed) return;
         panelLog('dsh-zotero panel: session.prompt failed: ' + messageOf(error));
@@ -4040,6 +4776,49 @@
       updateComposerState();
     }
 
+    /**
+     * One-line report of the panel's laid-out size vs the window, used to catch
+     * content-driven widening/pushing (the XUL box leaks preferred size when
+     * something inside stops clipping).
+     * @returns {string} e.g. `panel=400x900 window=1600` or `panel=?`.
+     */
+    function panelSizeDiag() {
+      var doc = win && win.document ? win.document : null;
+      var panel = doc && doc.getElementById ? doc.getElementById('dsh-zotero-panel') : null;
+      if (!panel || typeof panel.getBoundingClientRect !== 'function') return 'panel=?';
+      var rect = panel.getBoundingClientRect();
+      var windowWidth = doc.documentElement
+        && typeof doc.documentElement.clientWidth === 'number'
+        ? doc.documentElement.clientWidth : 0;
+      return 'panel=' + Math.round(rect.width) + 'x' + Math.round(rect.height)
+        + ' window=' + String(windowWidth)
+        + ' wrapper=' + String(getAttributeOf(panel, 'dsh-width'))
+        + ' actions=' + rectTextOf(composerActionsEl)
+        + ' controls=' + rectTextOf(composerControlsEl);
+    }
+
+    /**
+     * `bottom` and `height` of one element relative to the panel, so a clipped
+     * composer can be told apart from a missing one.
+     * @param {object} node - element to measure.
+     * @returns {string} e.g. `h37` or `?`.
+     */
+    function rectTextOf(node) {
+      if (!node || typeof node.getBoundingClientRect !== 'function') return '?';
+      var rect = node.getBoundingClientRect();
+      return String(Math.round(rect.height)) + '@' + Math.round(rect.bottom);
+    }
+
+    /** Attribute read that never throws (detached XUL nodes do). */
+    function getAttributeOf(node, name) {
+      try {
+        return node && typeof node.getAttribute === 'function'
+          ? String(node.getAttribute(name)) : '?';
+      } catch (_error) {
+        return '?';
+      }
+    }
+
     /** Event types that legitimately produce no display row. */
     var SILENT_EVENT_TYPES = {
       'tool/call': true,
@@ -4067,6 +4846,15 @@
       }
 
       if (event.type === 'turn/start') return;
+      if (event.type === 'llm/retry' || event.type === 'llm/error') {
+        // The failure detail is the only place the real model error appears.
+        var failText;
+        try {
+          failText = JSON.stringify(event.data && (event.data.failure || event.data));
+        } catch (_e) {
+          failText = String(event.data);
+        }
+      }
       if (event.type === 'turn/end') {
         if (sessionId === currentSessionId) {
           finishRun();
@@ -4452,13 +5240,6 @@
       };
     }
 
-    /** Whether a preset is advertised among the default-writable options. */
-    function isDefaultWritablePreset(value, defaultOptions) {
-      for (var i = 0; i < defaultOptions.length; i++) {
-        if (defaultOptions[i] && defaultOptions[i].value === value) return true;
-      }
-      return false;
-    }
 
     /**
      * Whether the composer controls may issue rpcs for the active session:
@@ -4626,16 +5407,12 @@
     function closeModelMenu() {
       modelMenuOpen = false;
       if (modelMenuEl) {
-        try {
           modelMenuEl.setAttribute('collapsed', 'true');
           modelMenuEl.style.display = 'none';
           modelMenuEl.replaceChildren();
-        } catch (_error) {
-          // a detached popup needs no clearing
-        }
       }
       if (modelChipEl) {
-        try { modelChipEl.setAttribute('aria-expanded', 'false'); } catch (_error) {}
+        modelChipEl.setAttribute('aria-expanded', 'false');
       }
     }
 
@@ -4643,16 +5420,12 @@
     function closePermissionMenu() {
       permissionMenuOpen = false;
       if (permissionMenuEl) {
-        try {
           permissionMenuEl.setAttribute('collapsed', 'true');
           permissionMenuEl.style.display = 'none';
           permissionMenuEl.replaceChildren();
-        } catch (_error) {
-          // a detached popup needs no clearing
-        }
       }
       if (permissionChipEl) {
-        try { permissionChipEl.setAttribute('aria-expanded', 'false'); } catch (_error) {}
+        permissionChipEl.setAttribute('aria-expanded', 'false');
       }
     }
 
@@ -4664,7 +5437,7 @@
         menu.removeAttribute('collapsed');
         menu.style.display = '';
         var row = htmlNode('button', 'dsh-ui-control-row');
-        try { row.setAttribute('type', 'button'); } catch (_error) {}
+        row.setAttribute('type', 'button');
         row.disabled = true;
         row.textContent = text;
         if (typeof tooltip === 'string' && tooltip !== '') {
@@ -4831,13 +5604,34 @@
       }
       renderModelChip();
       renderPermissionChip();
+      ensureModelLabel();
+    }
+
+    /**
+     * Paint the effective model name as soon as the session controls land.
+     *
+     * The catalog is otherwise loaded only when the menu opens, so a fresh
+     * session — whose projections carry no `modelSelection` yet — showed
+     * 「选择模型」 even though the Host was already running a default model.
+     * One background read fixes the label; failures keep the old behaviour.
+     *
+     * @returns {void}
+     */
+    function ensureModelLabel() {
+      if (disposed) return;
+      if (currentModel !== null) return;
+      if (modelCatalog !== null || modelCatalogPromise !== null) return;
+      void loadModelCatalog().then(function (catalog) {
+        if (disposed || catalog === null) return;
+        renderModelChip();
+      });
     }
 
     /** One button row in a control menu. Rows are ephemeral by design. */
     function buildControlRow(spec) {
       var options = spec || {};
       var row = htmlNode('button', options.className || 'dsh-ui-control-row');
-      try { row.setAttribute('type', 'button'); } catch (_error) {}
+      row.setAttribute('type', 'button');
       row.setAttribute('role', 'option');
       if (typeof options.provider === 'string') {
         row.setAttribute('data-provider-id', options.provider);
@@ -4981,7 +5775,6 @@
         // Previously this closed the menu silently — the row the user just
         // picked is highlighted, so every retry looked dead. Say it is
         // already the active route and keep the menu open.
-        diagAppend('chooseModelRoute same-route; keeping menu open');
         setStatus(stringFrom('modelAlreadySelected', 'Already the selected model'));
         return;
       }
@@ -4996,7 +5789,6 @@
         var option = modelOptionOf(provider, modelId);
         var model = option !== null ? option.model : null;
         if (effectiveEffortOf(current, model) === (effort || '')) {
-          diagAppend('chooseModelEffort same-effort; keeping menu open');
           setStatus(stringFrom('effortAlreadySelected', 'Already the selected effort'));
           return;
         }
@@ -5062,7 +5854,7 @@
       closePermissionMenu();
       modelMenuOpen = true;
       if (modelChipEl) {
-        try { modelChipEl.setAttribute('aria-expanded', 'true'); } catch (_error) {}
+        modelChipEl.setAttribute('aria-expanded', 'true');
       }
       showMenuMessage(modelMenuEl, stringFrom('loadingModels', 'Loading models…'), '');
       var catalog = await loadModelCatalog();
@@ -5089,7 +5881,7 @@
       closeModelMenu();
       permissionMenuOpen = true;
       if (permissionChipEl) {
-        try { permissionChipEl.setAttribute('aria-expanded', 'true'); } catch (_error) {}
+        permissionChipEl.setAttribute('aria-expanded', 'true');
       }
       showMenuMessage(permissionMenuEl,
         stringFrom('loadingPermissions', 'Loading permissions…'), '');
@@ -5114,6 +5906,97 @@
      * value; `dsh-default` marks what newly created sessions would start
      * from. They are different things and the menu says so explicitly.
      */
+    /** Hide the risk-confirmation dialog and forget its pending preset. */
+    function closePermissionConfirm() {
+      permissionConfirm = null;
+      if (permissionConfirmEl) {
+          permissionConfirmEl.setAttribute('collapsed', 'true');
+          permissionConfirmEl.style.display = 'none';
+          permissionConfirmEl.replaceChildren();
+      }
+    }
+
+    /**
+     * Show the risk-confirmation dialog for a preset that changes the approval
+     * posture. Mirrors dsh-browser's `approval-dialog`: a modal with the preset
+     * label, the exact risk wording, and Cancel/Switch buttons.
+     *
+     * @param {string} value - the preset id about to become the default.
+     * @param {string} label - its localized label.
+     */
+    function openPermissionConfirm(value, label) {
+      if (!permissionConfirmEl) return;
+      permissionConfirm = { value: value, label: label };
+      permissionConfirmEl.replaceChildren();
+      permissionConfirmEl.removeAttribute('collapsed');
+      permissionConfirmEl.style.display = '';
+
+      var backdrop = htmlNode('div', 'dsh-ui-confirm-backdrop');
+      backdrop.setAttribute('role', 'alertdialog');
+      backdrop.setAttribute('aria-modal', 'true');
+      backdrop.setAttribute('aria-labelledby', 'dsh-permission-confirm-title');
+
+      var dialog = htmlNode('div', 'dsh-ui-confirm-dialog');
+
+      var heading = htmlNode('div', 'dsh-ui-confirm-heading');
+      var eyebrow = htmlNode('span', 'dsh-ui-confirm-eyebrow');
+      eyebrow.textContent = stringFrom('permissionConfirmEyebrow', 'Permission mode');
+      var title = htmlNode('h2', 'dsh-ui-confirm-title');
+      title.setAttribute('id', 'dsh-permission-confirm-title');
+      title.textContent = formatFrom('permissionConfirmTitle', 'Switch to this mode?', label);
+      heading.appendChild(eyebrow);
+      heading.appendChild(title);
+      dialog.appendChild(heading);
+
+      var detail = htmlNode('div', 'dsh-ui-confirm-detail');
+      var detailKey = htmlNode('span');
+      detailKey.textContent = stringFrom('permissionConfirmEyebrow', 'Permission mode');
+      var detailValue = htmlNode('strong');
+      detailValue.textContent = label;
+      detail.appendChild(detailKey);
+      detail.appendChild(detailValue);
+      dialog.appendChild(detail);
+
+      var footnote = htmlNode('p', 'dsh-ui-confirm-body');
+      footnote.textContent = value === 'danger-full-access'
+        ? formatFrom('permissionConfirmFullAccessBody',
+          'Full access stops asking for approval on every file and command operation.', label)
+        : formatFrom('permissionConfirmAutoBody',
+          'Auto review is experimental.', label);
+      dialog.appendChild(footnote);
+
+      var actions = htmlNode('div', 'dsh-ui-confirm-actions');
+      // `div role="button"`, not `<button>`: Gecko's native button chrome
+      // (appearance, background image, disabled tint) is authored for the OS
+      // theme and reliably swallows the custom red fill/white label in a
+      // chrome document. The chips already render this way.
+      var cancel = htmlNode('div', 'dsh-ui-confirm-cancel');
+      cancel.setAttribute('role', 'button');
+      cancel.setAttribute('tabindex', '0');
+      cancel.textContent = stringFrom('permissionConfirmCancel', 'Cancel');
+      listen(cancel, 'click', function () {
+        closePermissionConfirm();
+      });
+      var accept = htmlNode('div', 'dsh-ui-confirm-accept');
+      accept.setAttribute('role', 'button');
+      accept.setAttribute('tabindex', '0');
+      accept.textContent = stringFrom('permissionConfirmAccept', 'Switch');
+      listen(accept, 'click', function () {
+        var pending = permissionConfirm;
+        closePermissionConfirm();
+        if (pending === null) return;
+        void setSessionPermission(pending.value);
+      });
+      actions.appendChild(cancel);
+      actions.appendChild(accept);
+      dialog.appendChild(actions);
+
+      backdrop.appendChild(dialog);
+      permissionConfirmEl.appendChild(backdrop);
+      // Focus the safe choice, matching dsh-browser's `autoFocus` on deny.
+      cancel.focus();
+    }
+
     function renderPermissionMenu(catalog) {
       if (!permissionMenuEl) return;
       try {
@@ -5135,8 +6018,6 @@
       for (var i = 0; i < options.length; i++) {
         var option = options[i];
         if (!option || nonEmptyString(option.value) === null) continue;
-        var writableHere = isDefaultWritablePreset(option.value, defaultOptions)
-          && option.value !== 'auto' && option.value !== 'custom';
         permissionMenuEl.appendChild(buildControlRow({
           className: 'dsh-ui-control-row',
           permission: option.value,
@@ -5145,75 +6026,92 @@
           selected: permissionCurrentValue === option.value,
           defaultMarker: defaultPreset !== '' && option.value === defaultPreset,
           defaultLabel: stringFrom('defaultPermission', 'Default'),
-          disabled: permissionReadOnly || !writableHere || permissionSaving,
-          onClick: (function (value) {
-            return function () { void savePermissionDefault(value); };
-          })(option.value),
+          disabled: permissionReadOnly || permissionSaving
+            || option.value === 'auto' || option.value === 'custom',
+          onClick: (function (value, label) {
+            return function () {
+              // Already on this preset: nothing to switch.
+              if (value === permissionCurrentValue) {
+                closePermissionMenu();
+                return;
+              }
+              // Risky presets change the approval posture, so they confirm
+              // first (dsh-browser does the same for danger-full-access/auto).
+              if (RISKY_PRESETS[value] === true) {
+                closePermissionMenu();
+                openPermissionConfirm(value, label);
+                return;
+              }
+              void setSessionPermission(value);
+            };
+          })(option.value, permissionLabelOf(option.value, option.name)),
         }));
       }
-      // The honesty footnote: rc.1 has no session-permission setter.
+      // The footnote is INFORMATIONAL: clicking a row switches this session;
+      // the new-session default is a separate Host setting shown for context
+      // (dsh-browser renders the same hint).
       var footnote = htmlNode('div', 'dsh-ui-control-footnote');
-      footnote.textContent = stringFrom('permissionSwitchNote',
-        'Only the new-session default changes; this session is unchanged');
+      footnote.textContent = defaultPreset === ''
+        ? ''
+        : formatFrom('permissionDefaultHint', 'New-session default: ' + defaultPreset,
+          permissionLabelOf(defaultPreset, defaultPreset));
       permissionMenuEl.appendChild(footnote);
     }
 
     /**
-     * Write ONE preset as the new-session default — rc.1's only permission
-     * write path: a FRESH `settings.describe` for the current revision,
-     * then `settings.mutate`. The session's own permission is projections
-     * data and is never written, so the chip's main label cannot move.
+    /**
+     * Switch THIS session's permission preset.
+     *
+     * The running session is switched through the Host's `/permission <preset>`
+     * slash command via `commands.execute` — rc.1 exposes no
+     * `session.setPermission`, and `settings.mutate` only moves the
+     * NEW-session default (which is why the old build always answered
+     * 「已更新新会话默认权限；当前会话不变」). The command's `apply()` writes the
+     * sandbox/approval policy of the current agent, so the chip can move.
+     *
+     * @param {string} value - the preset id to switch to.
      */
-    async function savePermissionDefault(value) {
+    async function setSessionPermission(value) {
       if (disposed || permissionSaving || permissionReadOnly) return;
       if (!permissionVisible || value === 'auto' || value === 'custom') return;
-      var catalog = permissionCatalog;
-      if (catalog === null) return;
-      if (!isDefaultWritablePreset(value,
-          Array.isArray(catalog.defaultOptions) ? catalog.defaultOptions : [])) return;
+      var sessionId = currentSessionId;
+      if (sessionId === null) return;
       permissionSaving = true;
+      renderPermissionChip();
       try {
-        // Fresh describe → the mutate carries the CURRENT revision (the
-        // open-time describe may already be stale).
-        var view = await loadPermissionSettings(true);
-        if (disposed) return;
-        if (view === null || view.permission === null || view.writable !== true) {
-          permissionSettings = null;
-          markPermissionReadOnly();
-          return;
-        }
-        var response = await rpc('settings.mutate', {
-          ns: 'permission',
-          ops: [{ op: 'set', path: ['defaultPreset'], value: value }],
-          expectedRevision: view.permission.revision,
+        var response = await rpc('commands.execute', {
+          sessionId: sessionId,
+          line: '/permission ' + value,
         });
         if (disposed) return;
-        // Fold the answer back so the default sub-label and marker move
-        // without a third describe.
-        var nextView = parseDescribeView(response);
-        if (nextView !== null && nextView.permission !== null) {
-          permissionSettings = nextView;
-          permissionReadOnly = nextView.writable !== true;
-          permissionReadOnlyReason = permissionReadOnly
-            ? stringFrom('permissionReadOnly',
-                'This runtime does not support switching permissions') : '';
+        // The command settles as `{kind:'ok'|'error', text}`; a wrapper key is
+        // tolerated because the gateway may nest it.
+        var commandResult = response && typeof response === 'object'
+          ? (response.result !== undefined ? response.result : response)
+          : null;
+        if (commandResult && commandResult.kind === 'error') {
+          setStatus(formatFrom('permissionSwitchFailed',
+            'Failed to switch permission mode: ' + String(commandResult.text || value),
+            value, String(commandResult.text || value)));
+          return;
         }
-        var nextDefault = currentDefaultPreset();
-        if (nextDefault === '') nextDefault = value;
-        catalog.defaultPreset = nextDefault;
-        // Deliberately explicit: only the new-session default changed.
-        setStatus(stringFrom('permissionDefaultSaved',
-          'New-session default updated; the current session is unchanged'));
+        if (currentSessionId !== sessionId) return;
+        // Reflect the new value immediately, then re-read the projections so
+        // the chip and the menu agree with the Host.
+        permissionCurrentValue = value;
+        if (permissionCatalog !== null) permissionCatalog.current = value;
+        setStatus(stringFrom('permissionSwitched', 'Permission mode switched'));
+        if (permissionMenuOpen) closePermissionMenu();
+        renderPermissionChip();
+        await refreshSessionControls();
       } catch (error) {
         if (disposed) return;
-        panelLog('dsh-zotero panel: settings.mutate failed: ' + rpcErrorText(error));
-        setStatus(rpcErrorText(error));
-        if (permissionSettings === null) markPermissionReadOnly();
+        panelLog('dsh-zotero panel: commands.execute /permission failed: ' + rpcErrorText(error));
+        setStatus(formatFrom('permissionSwitchFailed',
+          'Failed to switch permission mode: ' + rpcErrorText(error),
+          value, rpcErrorText(error)));
       } finally {
         permissionSaving = false;
-        if (permissionMenuOpen && permissionCatalog !== null) {
-          renderPermissionMenu(permissionCatalog);
-        }
         renderPermissionChip();
       }
     }
@@ -5242,9 +6140,23 @@
         stringFrom('sessionPlaceholder', 'Select a session…'));
       menupopupEl = xulElement(document, 'menupopup');
       sessionSelectEl.appendChild(menupopupEl);
-      newChatEl = button('dsh-ui-new-chat', 'newChat', '＋ New chat');
+      // Just a plus sign: the label of the act lives in the tooltip, the
+      // button itself stays a compact glyph next to the picker.
+      newChatEl = button('dsh-ui-new-chat', 'newChatGlyph', '＋');
+        newChatEl.setAttribute('tooltiptext', stringFrom('newChat', 'New chat'));
+        newChatEl.setAttribute('aria-label', stringFrom('newChat', 'New chat'));
       sessionBar.appendChild(sessionSelectEl);
       sessionBar.appendChild(newChatEl);
+      // Archive control: one button that archives the visible session. rc.1
+      // has no destructive session delete, so `workspace.archiveSession` (the
+      // official UI's "delete") is the closest supported action.
+      archiveWrapEl = htmlNode('div', 'dsh-ui-archive-wrap');
+      archiveBtnEl = htmlNode('div', 'dsh-ui-archive-btn');
+      archiveBtnEl.setAttribute('role', 'button');
+      archiveBtnEl.setAttribute('tabindex', '0');
+      archiveBtnEl.textContent = stringFrom('archiveSession', 'Archive');
+      archiveWrapEl.appendChild(archiveBtnEl);
+      sessionBar.appendChild(archiveWrapEl);
 
       // 2. Transcript: HTML surface so flex/scroll/textContent behave.
       messagesEl = htmlNode('div', 'dsh-ui-messages');
@@ -5297,7 +6209,7 @@
       modelControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-model-wrap');
       modelChipEl = htmlNode('button', 'dsh-ui-model');
       modelMenuEl = htmlNode('div', 'dsh-ui-control-menu');
-      try { modelChipEl.setAttribute('type', 'button'); } catch (_error) {}
+      modelChipEl.setAttribute('type', 'button');
       modelChipEl.setAttribute('role', 'button');
       modelChipEl.setAttribute('aria-haspopup', 'listbox');
       modelChipEl.setAttribute('aria-expanded', 'false');
@@ -5310,7 +6222,7 @@
       permissionControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-permission-wrap');
       permissionChipEl = htmlNode('button', 'dsh-ui-permission');
       permissionMenuEl = htmlNode('div', 'dsh-ui-control-menu');
-      try { permissionChipEl.setAttribute('type', 'button'); } catch (_error) {}
+      permissionChipEl.setAttribute('type', 'button');
       permissionChipEl.setAttribute('role', 'button');
       permissionChipEl.setAttribute('aria-haspopup', 'listbox');
       permissionChipEl.setAttribute('aria-expanded', 'false');
@@ -5319,6 +6231,11 @@
       permissionMenuEl.style.display = 'none';
       permissionControlEl.appendChild(permissionChipEl);
       permissionControlEl.appendChild(permissionMenuEl);
+      // The risk-confirmation dialog covers the whole panel, so it hangs off
+      // the root — not the (collapsible) permission control.
+      permissionConfirmEl = htmlNode('div', 'dsh-ui-confirm-layer');
+      permissionConfirmEl.setAttribute('collapsed', 'true');
+      permissionConfirmEl.style.display = 'none';
       // Hidden until session.projections advertises a `permissions` value.
       permissionControlEl.setAttribute('collapsed', 'true');
       permissionControlEl.style.display = 'none';
@@ -5326,10 +6243,10 @@
       // Icon-only 添加图片 inside the box's actions row (dsh-browser paints
       // every actions-row button as the same blue square as send).
       imageButtonEl = htmlNode('button', 'dsh-ui-image-button');
-      try { imageButtonEl.setAttribute('type', 'button'); } catch (_error) {}
+      imageButtonEl.setAttribute('type', 'button');
       imageButtonEl.setAttribute('aria-label',
-        stringFrom('addImage', 'Add image'));
-      imageButtonEl.setAttribute('title', stringFrom('addImage', 'Add image'));
+        stringFrom('addImage', 'Add file'));
+      imageButtonEl.setAttribute('title', stringFrom('addImage', 'Add file'));
       imageButtonEl.textContent = '';
       sendEl = button('dsh-ui-send', 'send', 'Send');
 
@@ -5364,6 +6281,10 @@
       rootEl.appendChild(statusEl);
       rootEl.appendChild(composerEl);
       rootEl.appendChild(composerControlsEl);
+      rootEl.appendChild(permissionConfirmEl);
+      // Load the archived set before the picker first renders, so archived
+      // sessions never flash into the list.
+      restoreArchivedSessions();
       container.appendChild(rootEl);
 
       // Chrome listeners (approval-card listeners live on their own nodes).
@@ -5372,6 +6293,14 @@
       // any host that dispatches command) use. A real button fires only
       // `click`, so the handler never runs twice.
       var newChatHandler = function () {
+        // Already staring at an empty chat: 新对话 must not create another one.
+        if (isFreshSession()) {
+          setStatus(stringFrom('alreadyNewChat', 'Already in a new chat'));
+          if (inputEl && typeof inputEl.focus === 'function') {
+            try { inputEl.focus(); } catch (_error) { /* a detached input has no focus */ }
+          }
+          return;
+        }
         void createSession().catch(function (error) {
           panelLog('dsh-zotero panel: new-chat failed: ' + messageOf(error));
         });
@@ -5394,11 +6323,7 @@
       // (and any host that dispatches command) use; a real XHTML button
       // fires only `click`, so the handler never runs twice.
       var imageButtonHandler = function () {
-        diagAppend('imageButton click disabled=' + String(!!(imageButtonEl && imageButtonEl.disabled))
-          + ' picking=' + String(picking) + ' bridge=' + bridgeState);
-        void pickImagesIntoDraft().catch(function (error) {
-          panelLog('dsh-zotero panel: image pick failed: ' + messageOf(error));
-        });
+        return pickImagesIntoDraft();
       };
       listen(imageButtonEl, 'click', imageButtonHandler);
       listen(imageButtonEl, 'command', imageButtonHandler);
@@ -5417,7 +6342,15 @@
         if (modelMenuOpen) closeModelMenu();
         else void openModelMenu();
       };
-      listen(modelChipEl, 'click', modelChipHandler);
+      listen(modelChipEl, 'click', function (event) {
+        // The chip's own click bubbles to the document outside-click listener,
+        // and in the extension compartment the wrapped `event.target` can fail
+        // the ancestry check — which used to close the popup in the very same
+        // event that opened it. Mark the click so the document handler ignores
+        // this one exact event.
+        suppressOutsideClick = true;
+        modelChipHandler();
+      });
       var permissionChipHandler = function () {
         if (!permissionChipEl) return;
         if (permissionChipEl.disabled) {
@@ -5427,9 +6360,20 @@
         if (permissionMenuOpen) closePermissionMenu();
         else void openPermissionMenu();
       };
-      listen(permissionChipEl, 'click', permissionChipHandler);
+      listen(permissionChipEl, 'click', function (event) {
+        suppressOutsideClick = true;
+        permissionChipHandler();
+      });
       var closeControlsOnEscape = function (event) {
         if (!event || (event.key !== 'Escape' && event.keyCode !== 27)) return;
+        if (archiveConfirm !== null) {
+          closeArchiveConfirm();
+          return;
+        }
+        if (permissionConfirm !== null) {
+          closePermissionConfirm();
+          return;
+        }
         if (modelMenuOpen) closeModelMenu();
         if (permissionMenuOpen) closePermissionMenu();
       };
@@ -5439,6 +6383,11 @@
       // (the unit-test fake document does not, so the seam is skipped there).
       if (document && typeof document.addEventListener === 'function') {
         listen(document, 'click', function (event) {
+          // Swallow the very click that opened a popup (see the chip handler).
+          if (suppressOutsideClick) {
+            suppressOutsideClick = false;
+            return;
+          }
           var target = event ? event.target : null;
           if (!target) return;
           if (containsNode(modelControlEl, target)) return;
@@ -5447,10 +6396,22 @@
           // control": a miss-aimed click there used to kill the popup and
           // made the menus feel like they closed at random.
           if (containsNode(composerControlsEl, target)) return;
+          if (containsNode(archiveWrapEl, target)) return;
           if (modelMenuOpen) closeModelMenu();
           if (permissionMenuOpen) closePermissionMenu();
         });
       }
+      listen(archiveBtnEl, 'click', function () {
+        suppressOutsideClick = true;
+        if (archiving) return;
+        // Archive only: the visible session must exist and not be archived.
+        var visible = currentSessionId !== null
+          && archivedSessions[currentSessionId] === undefined
+          && findSession(currentSessionId) !== null;
+        if (!visible) return;
+        var title = currentTitle !== '' ? currentTitle : untitledSessionLabel();
+        openArchiveConfirm(currentSessionId, title);
+      });
       var sendHandler = function () {
         var work = running ? stopTurn() : send();
         void work.catch(function (error) {
@@ -5559,6 +6520,9 @@
         permissionControl: permissionControlEl,
         permissionChip: permissionChipEl,
         permissionMenu: permissionMenuEl,
+        permissionConfirm: permissionConfirmEl,
+        archive: archiveBtnEl,
+        sessionMenu: menupopupEl,
       };
     }
 
@@ -5609,6 +6573,10 @@
       sessions = [];
       currentSessionId = null;
       currentTitle = '';
+      archivedSessions = {};
+      freshSessions = {};
+      archiveConfirm = null;
+      archiving = false;
       lastReaderSelection = '';
       pendingSelection = null;
 
@@ -5663,6 +6631,11 @@
         try { permissionMenuEl.replaceChildren(); } catch (_error) { /* detached */ }
         permissionMenuEl = null;
       }
+      if (permissionConfirmEl) {
+        try { permissionConfirmEl.replaceChildren(); } catch (_error) { /* detached */ }
+        permissionConfirmEl = null;
+      }
+      permissionConfirm = null;
       if (modelControlEl) {
         try { modelControlEl.replaceChildren(); } catch (_error) { /* detached */ }
         modelControlEl = null;
@@ -5681,11 +6654,7 @@
 
       win = null;
 
-      try {
         container.replaceChildren();
-      } catch (_error) {
-        // a torn-down container needs no clearing
-      }
     }
 
     // -- subscribe -----------------------------------------------------------

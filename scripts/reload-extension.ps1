@@ -46,13 +46,13 @@ Set-Location $root
 $profile = 'C:\Users\xiaozhu\AppData\Roaming\Zotero\Zotero\Profiles\1hast4oa.default'
 $profileExtensionsJson = Join-Path $profile 'extensions.json'
 $profilePrefs = Join-Path $profile 'prefs.js'
-$markerLine = 'user_pref("extensions.installedDistroAddon.dsh-zotero@dsh.local", true);'
+$markerLine = 'user_pref("extensions.installedDistroAddon.dsh-zotero@yuelei.github.io", true);'
 
 function Get-InstalledVersion {
   if (-not (Test-Path $profileExtensionsJson)) { return $null }
   try {
     $addons = (Get-Content $profileExtensionsJson -Raw -Encoding UTF8 | ConvertFrom-Json).addons
-    $addon = $addons | Where-Object { $_.id -eq 'dsh-zotero@dsh.local' } | Select-Object -First 1
+    $addon = $addons | Where-Object { $_.id -eq 'dsh-zotero@yuelei.github.io' } | Select-Object -First 1
     # Note: `return if (...) { } else { }` is NOT valid PowerShell — it
     # silently returns $null. Use an ordinary if statement.
     if ($addon) { return [string]$addon.version }
@@ -210,7 +210,7 @@ Write-Host '  marker 已移除'
 $distDir = 'D:\Zotero\distribution\extensions'
 Remove-Item 'D:\Zotero\distribution' -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-Copy-Item $xpi (Join-Path $distDir 'dsh-zotero@dsh.local.xpi') -Force
+Copy-Item $xpi (Join-Path $distDir 'dsh-zotero@yuelei.github.io.xpi') -Force
 
 # 5d. 启动 Zotero
 Write-Host '  启动 Zotero…'
@@ -230,7 +230,7 @@ $ok = $nowInstalled -eq $target
 $active = $null
 try {
   $addon = (Get-Content $profileExtensionsJson -Raw -Encoding UTF8 | ConvertFrom-Json).addons |
-    Where-Object { $_.id -eq 'dsh-zotero@dsh.local' } | Select-Object -First 1
+    Where-Object { $_.id -eq 'dsh-zotero@yuelei.github.io' } | Select-Object -First 1
   $active = [bool]$addon.active
 } catch { }
 

@@ -3,7 +3,7 @@
  *
  * The controller is deliberately pure: every piece of host behaviour arrives
  * through injected callbacks (`getBridgeState`, `isEnabled`, `setEnabled`,
- * `getDiscoveredUrl`, `openPanel`) plus a strings object, and element creation
+ * `getDiscoveredUrl`) plus a strings object, and element creation
  * goes through the injected `document`. It never references `Zotero`, so these
  * tests drive it with a minimal fake document/window — plain objects exposing
  * only what the controller touches: `appendChild`, `removeChild`,
@@ -154,7 +154,7 @@ function setup({
 } = {}) {
   const { ns } = loadScriptContext('menu.js', { protocol: false });
   const status = { state, enabled, discoveredUrl, panelVisible };
-  const calls = { setEnabled: [], openPanel: [], togglePanel: [] };
+  const calls = { setEnabled: [], togglePanel: [] };
   const controller = ns.menu.createMenuController({
     strings: strings ?? ns.menu.STRINGS.en,
     getBridgeState: () => status.state,
@@ -164,9 +164,6 @@ function setup({
       status.enabled = value;
     },
     getDiscoveredUrl: () => status.discoveredUrl,
-    openPanel: (url) => {
-      calls.openPanel.push(url);
-    },
     // Simulates bootstrap's wiring to the panel shell: toggling flips the
     // observable state, exactly as shell.setVisible() + onToggleVisible do.
     isPanelVisible: () => status.panelVisible,
@@ -184,14 +181,13 @@ function setup({
  */
 function structure(record) {
   const popup = record.menu.children[0];
-  const [statusRow, separator1, toggle, separator2, panel, panelToggle] = popup.children;
+  const [statusRow, separator1, toggle, separator2, panelToggle] = popup.children;
   const statusLine = statusRow.children[0];
   return {
     menu: record.menu,
     popup,
     statusRow,
     toggle,
-    panel,
     panelToggle,
     separators: [separator1, separator2],
     dot: statusLine.children[0],
@@ -204,7 +200,7 @@ function structure(record) {
 // 1. mount() structure
 // ---------------------------------------------------------------------------
 
-test('mount() appends a dsh-zotero menu to the menubar with six popup children', () => {
+test('mount() appends a dsh-zotero menu to the menubar with five popup children', () => {
   const { controller, win, ns } = setup();
   const record = controller.mount(win);
   assert.ok(record, 'mount should return the per-window record');
@@ -219,8 +215,8 @@ test('mount() appends a dsh-zotero menu to the menubar with six popup children',
   assert.equal(dom.popup.tagName, 'MENUPOPUP');
   assert.equal(
     dom.popup.children.length,
-    6,
-    'contract: status, separator, toggle, separator, openPanel, panelToggle',
+    5,
+    'contract: status, separator, toggle, separator, panelToggle',
   );
   assert.equal(dom.statusRow.tagName, 'VBOX', 'status is one display-only row');
   assert.equal(dom.statusRow.getAttribute('disabled'), 'true', 'status row is disabled');
@@ -228,9 +224,8 @@ test('mount() appends a dsh-zotero menu to the menubar with six popup children',
   assert.equal(dom.separators[0].tagName, 'MENUSEPARATOR');
   assert.equal(dom.toggle.tagName, 'MENUITEM');
   assert.equal(dom.separators[1].tagName, 'MENUSEPARATOR');
-  assert.equal(dom.panel.tagName, 'MENUITEM');
   assert.equal(dom.panelToggle.tagName, 'MENUITEM',
-    'panel-visibility row sits immediately after the open-panel row');
+    'the panel-visibility row is the last entry');
 });
 
 test('mount() is idempotent per window and refresh() updates every mounted window', () => {
@@ -324,13 +319,11 @@ test('unmount() removes the menu and clears handlers; safe to repeat or to call 
   const record = controller.mount(win);
   const dom = structure(record);
   assert.equal(dom.toggle.listeners.get('command').length, 1);
-  assert.equal(dom.panel.listeners.get('command').length, 1);
   assert.equal(dom.panelToggle.listeners.get('command').length, 1);
 
   controller.unmount(win);
   assert.equal(win.menubar.children.length, 0, 'menu removed from the menubar');
   assert.equal(dom.toggle.listeners.get('command').length, 0, 'toggle handler cleared');
-  assert.equal(dom.panel.listeners.get('command').length, 0, 'panel handler cleared');
   assert.equal(dom.panelToggle.listeners.get('command').length, 0, 'panelToggle handler cleared');
 
   // Dispatching after unmount must be a no-op.
@@ -358,7 +351,7 @@ test('zh and en strings produce correctly localized labels', () => {
   const { ns } = loadScriptContext('menu.js', { protocol: false });
 
   const zhStatus = { state: 'ready', enabled: true, discoveredUrl: undefined };
-  const zhCalls = { setEnabled: [], openPanel: [] };
+  const zhCalls = { setEnabled: [] };
   const zhController = ns.menu.createMenuController({
     strings: ns.menu.STRINGS.zh,
     getBridgeState: () => zhStatus.state,
@@ -368,7 +361,6 @@ test('zh and en strings produce correctly localized labels', () => {
       zhStatus.enabled = value;
     },
     getDiscoveredUrl: () => zhStatus.discoveredUrl,
-    openPanel: () => {},
   });
   const zhDom = structure(zhController.mount(makeWindow()));
 
@@ -379,8 +371,6 @@ test('zh and en strings produce correctly localized labels', () => {
   assert.equal(enDom.text.value, 'Connected');
   assert.equal(zhDom.toggle.label, '暂停连接');
   assert.equal(enDom.toggle.label, 'Pause');
-  assert.equal(zhDom.panel.label, '打开 dsh 面板');
-  assert.equal(enDom.panel.label, 'Open dsh panel');
   // Panel-visibility row: zh controller has no isPanelVisible dep → defaults
   // to hidden; setup() defaults panelVisible=false as well.
   assert.equal(zhDom.panelToggle.label, '显示助手面板');
@@ -404,36 +394,19 @@ test('stringsForLocale picks Simplified Chinese for any zh* locale and English o
 });
 
 // ---------------------------------------------------------------------------
-// 6. Panel row + discovered URL
+// 6. Discovered URL
 // ---------------------------------------------------------------------------
 
-test('panel row is disabled with no discovery result and enabled once a ws URL arrives', () => {
-  const { controller, status, calls, win } = setup({ discoveredUrl: undefined });
+test('the detail row reports the discovered bridge URL once it arrives', () => {
+  const { controller, status, win } = setup({ discoveredUrl: undefined });
   const dom = structure(controller.mount(win));
 
-  assert.equal(dom.panel.disabled, true, 'panel disabled when nothing was discovered');
-  assert.equal(dom.panel.getAttribute('disabled'), 'true');
-  dom.panel.dispatch('command');
-  assert.deepEqual(calls.openPanel, [], 'disabled panel must not open anything');
+  assert.equal(dom.detail.value, 'No dsh found', 'the empty state names the missing dsh');
 
   status.discoveredUrl = 'ws://127.0.0.1:59025/zotero/bridge';
   controller.refresh();
-  assert.equal(dom.panel.disabled, false, 'panel enabled after discovery');
-  assert.equal(dom.detail.value, 'ws://127.0.0.1:59025/zotero/bridge', 'detail line shows the bridge URL');
-
-  dom.panel.dispatch('command');
-  assert.deepEqual(calls.openPanel, ['http://127.0.0.1:59025']);
-});
-
-test('webUrlFromWsUrl derives the HTTP GUI origin and rejects unusable input', () => {
-  const { ns } = loadScriptContext('menu.js', { protocol: false });
-  const toWeb = ns.menu.webUrlFromWsUrl;
-  assert.equal(toWeb('ws://127.0.0.1:59025/zotero/bridge'), 'http://127.0.0.1:59025');
-  assert.equal(toWeb('ws://127.0.0.1:3080'), 'http://127.0.0.1:3080');
-  assert.equal(toWeb('wss://127.0.0.1:443/zotero/bridge'), 'https://127.0.0.1:443');
-  assert.equal(toWeb(undefined), undefined);
-  assert.equal(toWeb(''), undefined);
-  assert.equal(toWeb('not a url'), undefined);
+  assert.equal(dom.detail.value, 'ws://127.0.0.1:59025/zotero/bridge',
+    'detail line shows the bridge URL');
 });
 
 // ---------------------------------------------------------------------------

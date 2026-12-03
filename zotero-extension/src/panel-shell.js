@@ -95,10 +95,14 @@
   var ROOT_WIDTH_ATTR = 'dsh-zotero-panel-width';
 
   var DEFAULT_WIDTH = '360';
-  var MIN_WIDTH = '240';
-  /** Sanity clamp when reading a previously persisted width. */
-  var MIN_WIDTH_NUMBER = 200;
+  /** Single source of truth for the narrowest usable panel, in px. */
+  var MIN_WIDTH_NUMBER = 240;
+  var MIN_WIDTH = String(MIN_WIDTH_NUMBER);
   var MAX_WIDTH_NUMBER = 1200;
+  /** First-mount width: this share of the dock area, before any drag. */
+  var DEFAULT_WIDTH_RATIO = 0.25;
+  /** Hardest the panel may ever get, as a share of the dock area. */
+  var MAX_WIDTH_RATIO = 0.85;
 
   var FALLBACK_TITLE = 'dsh Assistant';
   var FALLBACK_PLACEHOLDER = 'Panel loading soon…';
@@ -401,9 +405,10 @@
      * Read the width previously saved for this window.
      *
      * @param {object} document - target document.
-     * @returns {string} a clamped width in px, or {@link DEFAULT_WIDTH}.
+     * @param {string} fallback - width to use when nothing was saved yet.
+     * @returns {string} a clamped width in px.
      */
-    function readSavedWidth(document) {
+    function readSavedWidth(document, fallback) {
       var raw = null;
       try {
         if (document && document.documentElement) {
@@ -413,10 +418,107 @@
         raw = null;
       }
       var number = typeof raw === 'string' ? parseInt(raw, 10) : NaN;
-      if (!isFinite(number) || number < MIN_WIDTH_NUMBER || number > MAX_WIDTH_NUMBER) {
-        return DEFAULT_WIDTH;
+      // A saved value at or below the CSS minimum is not a real user choice:
+      // it is what Gecko reports when it failed to apply the attribute (seen
+      // as `panelRect [.., 240, ..]` right after mount), so treat it as unset.
+      var cssMin = parseInt(MIN_WIDTH, 10);
+      if (!isFinite(number) || number < MIN_WIDTH_NUMBER
+        || number > MAX_WIDTH_NUMBER || number <= cssMin) {
+        return fallback;
       }
       return String(number);
+    }
+
+    /**
+     * Pin the panel to an exact width.
+     *
+     * The `width` attribute alone is NOT authoritative: this is a XUL box, and
+     * both its content's preferred size and Gecko's own splitter bookkeeping
+     * can move the laid-out width away from it (measured in the wild: attribute
+     * 384px, layout 240px, later 669px). `max-width` IS honoured — it pinned the
+     * panel exactly at its ceiling during earlier debugging — so the intended
+     * width is written as an inline width/min/max triple.
+     *
+     * @param {object} record - the mounted panel record.
+     */
+    function pinWidth(record) {
+      if (!record || !record.panel) return;
+      var dock = rectOf(record.dockParent);
+      var allowance = dock === null || !isFinite(dock[2]) || dock[2] <= 0
+        ? MAX_WIDTH_NUMBER
+        : Math.round(dock[2] * MAX_WIDTH_RATIO);
+      var width = getAttributeSafe(record.panel, 'width');
+      var number = typeof width === 'string' ? parseInt(width, 10) : NaN;
+      if (!isFinite(number) || number < MIN_WIDTH_NUMBER) number = MIN_WIDTH_NUMBER;
+      if (number > MAX_WIDTH_NUMBER) number = MAX_WIDTH_NUMBER;
+      if (number > allowance) number = allowance;
+      var px = String(number) + 'px';
+      setAttributeSafe(record.panel, 'width', String(number));
+      setAttributeSafe(record.panel, 'dsh-width', String(number));
+        record.panel.style.width = px;
+        record.panel.style.minWidth = px;
+        record.panel.style.maxWidth = px;
+    }
+
+    /**
+     * Track one splitter drag and resize the panel ourselves.
+     *
+     * The panel's width is pinned as an inline width/min/max triple, so Gecko's
+     * native splitter drag cannot widen it (max-width equals the current
+     * width). Every move therefore rewrites the `width` attribute and re-pins;
+     * `pinWidth` owns the clamping (minimum, maximum, and the dock allowance).
+     *
+     * @param {object} record - the mounted panel record.
+     * @param {object} event - the `mousedown` that started the drag.
+     * @returns {void}
+     */
+    function beginDrag(record, event) {
+      var doc = record && record.document;
+      if (!doc || typeof doc.addEventListener !== 'function') return;
+      var startX = event && typeof event.screenX === 'number' ? event.screenX : NaN;
+      if (!isFinite(startX)) return;
+      var startWidth = parseInt(getAttributeSafe(record.panel, 'width'), 10);
+      if (!isFinite(startWidth)) startWidth = parseInt(MIN_WIDTH, 10);
+
+      function onMove(moveEvent) {
+        if (!moveEvent || typeof moveEvent.screenX !== 'number') return;
+        // Dragging LEFT widens the panel: it is docked on the right edge.
+        var next = startWidth - (moveEvent.screenX - startX);
+        setAttributeSafe(record.panel, 'width', String(Math.round(next)));
+        pinWidth(record);
+      }
+
+      function onUp() {
+        doc.removeEventListener('mousemove', onMove, true);
+        doc.removeEventListener('mouseup', onUp, true);
+        record.dragMoveHandler = null;
+        record.dragEndHandler = null;
+        persistWidth(record);
+      }
+
+      record.dragMoveHandler = onMove;
+      record.dragEndHandler = onUp;
+      doc.addEventListener('mousemove', onMove, true);
+      doc.addEventListener('mouseup', onUp, true);
+    }
+
+    /**
+     * The first-mount width: {@link DEFAULT_WIDTH_RATIO} of the dock area, so
+     * the panel opens at a quarter of the window on any display instead of a
+     * fixed pixel size. Falls back to {@link DEFAULT_WIDTH} when the dock has
+     * no measurable width yet (the very first layout pass).
+     *
+     * @param {object} dockParent - the element the panel is docked into.
+     * @returns {string} width in px.
+     */
+    function defaultWidthFor(dockParent) {
+      var rect = rectOf(dockParent);
+      var available = rect === null ? 0 : rect[2];
+      if (!isFinite(available) || available <= 0) return DEFAULT_WIDTH;
+      var width = Math.round(available * DEFAULT_WIDTH_RATIO);
+      if (width < MIN_WIDTH_NUMBER) width = MIN_WIDTH_NUMBER;
+      if (width > MAX_WIDTH_NUMBER) width = MAX_WIDTH_NUMBER;
+      return String(width);
     }
 
     // -- element construction ------------------------------------------------
@@ -435,12 +537,17 @@
       // (flex=1) absorbs the difference — Gecko's tested "splitter-after"
       // topology. No <grippy>: collapse is driven solely by setVisible(), so
       // the splitter can never desync the dsh-zotero.panelVisible pref.
+      // Splitter: a visual grip only. Its native resize is DISABLED
+      // (`resizeafter="none"`) because the panel's width is pinned with inline
+      // width/min/max (see `pinWidth`), and a native Gecko drag cannot move a
+      // max-width that equals the current width — the grip looked dead. The
+      // drag below sets the width itself.
       var splitter = makeElement(document, 'splitter');
       setAttributeSafe(splitter, 'id', SPLITTER_ID);
       setAttributeSafe(splitter, 'class', 'dsh-zotero-panel-splitter');
       setAttributeSafe(splitter, 'orient', 'horizontal');
       setAttributeSafe(splitter, 'resizebefore', 'none');
-      setAttributeSafe(splitter, 'resizeafter', 'sibling');
+      setAttributeSafe(splitter, 'resizeafter', 'none');
 
       // Panel: width-based box (flex=0), exactly like Zotero's own
       // #zotero-item-pane; the splitter updates `width` while dragging.
@@ -629,7 +736,7 @@
       var staleSplitter = byId(document, SPLITTER_ID);
       if (staleSplitter) removeSafe(staleSplitter);
 
-      var width = readSavedWidth(document);
+      var width = readSavedWidth(document, defaultWidthFor(dockParent));
       var style = ensureStyle(document);
       var built;
       try {
@@ -660,7 +767,22 @@
         setVisible(window, false);
       };
       record.widthHandler = function () {
+        // Drag finished: adopt the new width and pin it again so the next
+        // streamed reply cannot stretch the panel.
+        pinWidth(record);
         persistWidth(record);
+      };
+      record.dragStartHandler = function (event) {
+        // Hand-rolled resize: the panel is pinned (inline width/min/max), so a
+        // native splitter drag would be clamped by max-width and feel dead.
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        beginDrag(record, event);
+      };
+      record.resizeHandler = function () {
+        // A narrower window shrinks the allowance; re-pin so the panel never
+        // covers more than the dock.
+        pinWidth(record);
       };
 
       // Splitter first, then panel: both become the LAST children of the dock
@@ -684,8 +806,22 @@
       } catch (error) {
         log('dsh-zotero panel: could not attach the width handler: ' + messageOf(error));
       }
+      try {
+        built.splitter.addEventListener('mousedown', record.dragStartHandler);
+      } catch (error) {
+        log('dsh-zotero panel: could not attach the drag handler: ' + messageOf(error));
+      }
+      try {
+        if (window && typeof window.addEventListener === 'function') {
+          window.addEventListener('resize', record.resizeHandler);
+        }
+      } catch (error) {
+        log('dsh-zotero panel: could not attach the resize handler: ' + messageOf(error));
+      }
 
       mounted.set(window, record);
+      // Make the intended width authoritative (see `pinWidth`).
+      pinWidth(record);
       try {
         // Rects make "mounted but not laid out" distinguishable: if the panel
         // landed in a non-visible document, its client rect collapses while
@@ -732,8 +868,39 @@
       } catch (_error) {
         // the element may already be gone with its window
       }
+      try {
+        if (record.dragStartHandler && record.splitter) {
+          record.splitter.removeEventListener('mousedown', record.dragStartHandler);
+        }
+      } catch (_error) {
+        // the element may already be gone with its window
+      }
+      try {
+        if (record.resizeHandler && window && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('resize', record.resizeHandler);
+        }
+      } catch (_error) {
+        // the element may already be gone with its window
+      }
+      // A drag in flight when the panel goes away must not keep listening.
+      try {
+        if (record.document && typeof record.document.removeEventListener === 'function') {
+          if (record.dragMoveHandler) {
+            record.document.removeEventListener('mousemove', record.dragMoveHandler, true);
+          }
+          if (record.dragEndHandler) {
+            record.document.removeEventListener('mouseup', record.dragEndHandler, true);
+          }
+        }
+      } catch (_error) {
+        // the document may already be gone with its window
+      }
+      record.dragMoveHandler = null;
+      record.dragEndHandler = null;
       record.closeHandler = null;
       record.widthHandler = null;
+      record.dragStartHandler = null;
+      record.resizeHandler = null;
 
       // Persist the live width before the element disappears, so the next
       // mount in this window restores the user's last size.
@@ -849,13 +1016,14 @@
     '  background-color: #f7f7f7;',
     '  border-left: 1px solid #cfcfcf;',
     '  min-width: ' + MIN_WIDTH + 'px;',
-    // The panel is a flex item of #browser and Gecko derives its base size
-    // from content when the XUL width attribute is over-constrained, so a long
-    // assistant line (or a nowrap heading) can balloon the panel across the
-    // paper. A percentage ceiling is resolved against #browser, so the panel
-    // can never cover more than this share of the window no matter what the
-    // content looks like; splitter resizes stay possible below the ceiling.
-    '  max-width: 25%;',
+    // XUL boxes size themselves from their CONTENT's preferred width, so one
+    // long assistant line (or a nowrap heading) used to stretch the panel the
+    // moment a reply streamed in. Making the panel a scroll container pins its
+    // min-content width to 0, so the `width` attribute alone decides the size:
+    // the 25% default holds and the splitter is the only thing that can change
+    // it. The percentage ceiling below is then just a drag limit.
+    '  overflow: hidden;',
+    '  max-width: 85%;',
     // The reader's right pane lives INSIDE #appcontent; squeezing #appcontent
     // to make room for this dock makes that pane's hbox overflow to the right,
     // painting across this panel's rectangle. As a flex child of #browser,
@@ -906,7 +1074,15 @@
     '.dsh-zotero-panel-body {',
     // No padding: the chat UI paints its own dsh canvas edge-to-edge.
     '  padding: 0;',
+    // The body is the positioning + clipping box for the chat UI. `.dsh-ui-root`
+    // is absolutely positioned inside it, so the transcript's preferred size
+    // never leaks into the XUL box (that leak widened the panel and pushed the
+    // composer out of the window). The menus/confirm overlay are positioned
+    // inside `.dsh-ui-root`, so they are unaffected by this clip.
+    '  position: relative;',
     '  overflow: hidden;',
+    '  min-width: 0;',
+    '  min-height: 0;',
     '}',
     '.dsh-zotero-panel-placeholder {',
     '  color: #888888;',

@@ -123,6 +123,26 @@ class FakeDocument {
     this.documentElement = new FakeElement(this, 'window');
     this.children = [this.documentElement];
     this.created = [];
+    // Real documents accept document-level listeners; the splitter drag relies
+    // on them, so the fake has to offer the same surface.
+    this.listeners = new Map();
+  }
+
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(handler);
+  }
+
+  removeEventListener(type, handler) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const index = list.indexOf(handler);
+    if (index !== -1) list.splice(index, 1);
+  }
+
+  dispatch(type, event = {}) {
+    const list = this.listeners.has(type) ? [...this.listeners.get(type)] : [];
+    for (const handler of list) handler({ type, target: this, ...event });
   }
 
   createElement(tag) {
@@ -308,7 +328,10 @@ test('mount() appends splitter + panel as the last children of #browser', () => 
   // flex=1 #appcontent absorbs the difference (Gecko's tested splitter-after
   // pattern in layout/xul/test/test_splitter_sibling.xhtml).
   assert.equal(splitter.getAttribute('resizebefore'), 'none');
-  assert.equal(splitter.getAttribute('resizeafter'), 'sibling');
+  // Native resize is OFF: the panel is pinned with inline width/min/max, so a
+  // Gecko splitter drag would be clamped and look dead. `beginDrag` in the
+  // shell performs the resize instead.
+  assert.equal(splitter.getAttribute('resizeafter'), 'none');
 
   assert.equal(panel.tagName, 'VBOX');
   assert.equal(panel.getAttribute('id'), 'dsh-zotero-panel');
@@ -321,6 +344,83 @@ test('mount() appends splitter + panel as the last children of #browser', () => 
 
   // The info pane is scoped to the library tab; the panel must not go there.
   assert.equal(win.itemPane.children.length, 0, 'info pane left untouched');
+});
+
+test('mount() opens the panel at 25% of the dock area when nothing was persisted', () => {
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  win.browser.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1600, height: 900 });
+
+  const record = shell.mount(win);
+  assert.equal(record.panel.getAttribute('width'), '400', '1600 * 0.25');
+  assert.equal(record.panel.getAttribute('dsh-width'), '400');
+});
+
+test('mount() keeps a persisted drag width instead of the 25% default', () => {
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  win.browser.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1600, height: 900 });
+  win.document.documentElement.attributes.set('dsh-zotero-panel-width', '720');
+
+  const record = shell.mount(win);
+  assert.equal(record.panel.getAttribute('width'), '720', 'the user drag wins over the default');
+});
+
+test('mount() pins the width as an inline width/min/max triple so XUL cannot drift it', () => {
+  // The `width` attribute alone is not authoritative in a XUL box (measured:
+  // attribute 384px, layout 240px, later 669px), while `max-width` clamped the
+  // panel exactly, so the intended width is pinned inline.
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  win.browser.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1600, height: 900 });
+
+  const record = shell.mount(win);
+  assert.equal(record.panel.style.width, '400px');
+  assert.equal(record.panel.style.minWidth, '400px');
+  assert.equal(record.panel.style.maxWidth, '400px');
+});
+
+test('mount() ignores a saved width that is just the CSS minimum', () => {
+  // Gecko reports the CSS minimum when it failed to apply the attribute, so a
+  // saved 240px is not a real user choice and must not stick.
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  win.browser.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1600, height: 900 });
+  win.document.documentElement.attributes.set('dsh-zotero-panel-width', '240');
+
+  const record = shell.mount(win);
+  assert.equal(record.panel.getAttribute('width'), '400', 'the 25% default is used instead');
+});
+
+test('dragging the splitter resizes the pinned panel', () => {
+  // The native splitter resize is disabled, so the shell must move the width
+  // itself — a pinned max-width would otherwise refuse to grow.
+  const ns = loadNs();
+  const { shell } = createShell(ns);
+  const win = makeMainWindow();
+  win.browser.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1600, height: 900 });
+
+  const record = shell.mount(win);
+  assert.equal(record.panel.style.width, '400px');
+
+  // Press the grip at x=800, then drag LEFT by 200px → the panel grows.
+  record.splitter.dispatch('mousedown', { screenX: 800 });
+  win.document.dispatch('mousemove', { screenX: 600 });
+  win.document.dispatch('mouseup', { screenX: 600 });
+
+  assert.equal(record.panel.getAttribute('width'), '600', 'drag left widens the panel');
+  assert.equal(record.panel.style.width, '600px', 'the pin follows the drag');
+  assert.equal(record.panel.style.maxWidth, '600px');
+
+  // And right again, but never below the CSS minimum.
+  record.splitter.dispatch('mousedown', { screenX: 800 });
+  win.document.dispatch('mousemove', { screenX: 1600 });
+  win.document.dispatch('mouseup', { screenX: 1600 });
+  assert.equal(record.panel.getAttribute('width'), '240', 'clamped at the CSS minimum');
 });
 
 test('mount() recovers when the host detaches the panel nodes after an early mount', () => {
@@ -486,8 +586,15 @@ test('mount() injects exactly one stylesheet (#dsh-zotero-panel-style) on docume
   assert.match(style.textContent, /\.dsh-zotero-panel\s*\{/);
   assert.match(style.textContent, /\.dsh-zotero-panel-close:hover/);
   assert.match(style.textContent, /@media \(prefers-color-scheme: dark\)/);
-  assert.match(style.textContent, /max-width:\s*25%/,
-    'the panel must have a hard width ceiling: content-driven growth may not cover the paper');
+  assert.match(style.textContent, /max-width:\s*85%/,
+    'the panel needs a width ceiling for content, but it must sit above any '
+    + 'draggable width so the splitter can widen the panel');
+  assert.match(style.textContent, /\.dsh-zotero-panel\s*\{[^}]*overflow:\s*hidden/s,
+    'the panel must clip: a XUL box that is not a scroll container sizes '
+    + 'itself from its content and a streaming reply would widen it');
+  assert.match(style.textContent, /\.dsh-zotero-panel-body\s*\{[^}]*overflow:\s*hidden/s,
+    'the body must clip too: otherwise the transcript height/width leaks into '
+    + 'the XUL box and pushes the composer out while widening the panel');
   assert.match(style.textContent, /\.dsh-zotero-panel-whale\s*\{/,
     'the header whale needs its own sizing rule');
   assert.match(style.textContent, /rgba\(255, 255, 255, 0\.96\)/,

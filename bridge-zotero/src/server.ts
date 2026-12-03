@@ -103,6 +103,14 @@ export interface BridgeServerDeps {
    */
   api?: HostApi
   /**
+   * Lazy provider for the panel RPC adapter. When set it is consulted at each
+   * use (preferred over {@link api}), so a plugin whose `apply` runs before
+   * `typertGateway`/`connection` register still picks the adapter up once the
+   * services appear — the private background dsh boots the bridge bundle ahead
+   * of the gateway in some compositions.
+   */
+  apiProvider?: () => HostApi | undefined
+  /**
    * Structural handle on the DSH-side Zotero context injector. `context.share`
    * is OUR invented method — the gateway has no such method — so the server
    * serves it locally through this handle and never forwards it.
@@ -504,6 +512,16 @@ export class BridgeServer {
   }
 
   /**
+   * The panel RPC adapter for this call. Prefers the lazy {@link
+   * BridgeServerDeps.apiProvider} (consulted every time so a late-registering
+   * gateway is picked up), then the static {@link BridgeServerDeps.api}.
+   * @returns the adapter, or undefined when the host provides none.
+   */
+  private resolveApi(): HostApi | undefined {
+    return this.deps.apiProvider !== undefined ? this.deps.apiProvider() : this.deps.api
+  }
+
+  /**
    * Whether the connected extension can serve `zotero_get_reader_text`.
    * Read by the plugin when it (re)registers that tool.
    * @returns true only for a live connection whose `hello` advertised it.
@@ -770,7 +788,7 @@ export class BridgeServer {
       this.handleContextShare(conn, frame)
       return
     }
-    const api = this.deps.api
+    const api = this.resolveApi()
     if (api === undefined) {
       sendFrame(conn.ws, {
         t: 'rpc.result',
@@ -822,7 +840,7 @@ export class BridgeServer {
    * @param frame - the parsed respond frame.
    */
   private async handleRespond(conn: ReadyConnection, frame: Extract<ClientFrame, { t: 'respond' }>): Promise<void> {
-    const api = this.deps.api
+    const api = this.resolveApi()
     if (api === undefined) {
       sendFrame(conn.ws, {
         t: 'respond.result',
@@ -911,7 +929,7 @@ export class BridgeServer {
    * @returns the pump promise; resolves after the pump has stopped.
    */
   private startEventPump(ws: WebSocket, abort: AbortController): Promise<void> {
-    const api = this.deps.api
+    const api = this.resolveApi()
     if (api === undefined) return Promise.resolve()
     return (async () => {
       try {

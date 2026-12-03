@@ -1,16 +1,20 @@
 {
   "manifest_version": 2,
   "name": "dsh Zotero bridge",
-  "version": "0.3.28",
+  "version": "0.3.80",
   "description": "Lets a local dsh instance read and write this Zotero library.",
   "author": "dsh-zotero contributors",
-  "homepage_url": "https://github.com/",
+  "homepage_url": "https://github.com/1583477320/dsh-zotero",
   "applications": {
     "zotero": {
-      "id": "dsh-zotero@dsh.local",
-      "update_url": "https://example.invalid/dsh-zotero/update.json",
+      "id": "dsh-zotero@yuelei.github.io",
+      "update_url": "https://raw.githubusercontent.com/1583477320/dsh-zotero/main/update.json",
       "strict_min_version": "10.0",
       "strict_max_version": "11.*"
     }
+  },
+  "icons": {
+    "48": "chrome/content/deepseek-256.png",
+    "96": "chrome/content/deepseek-256.png"
   }
 }

@@ -636,7 +636,6 @@ function invokeTarget(call: HostRpcCall): InvokeTarget | { readonly error: HostR
       // @Remote('list') list(_request: SessionListRequest, signal)
       return { namespace: 'session', method: 'list', args: { _request: call.payload } }
     case 'session.create':
-    case 'session.state':
     case 'session.cancel': {
       // @Remote('create'|'state'|'cancel') <method>(request: ..., signal?)
       const parts = call.method.split('.')
@@ -665,6 +664,26 @@ function invokeTarget(call: HostRpcCall): InvokeTarget | { readonly error: HostR
     case 'permissionPresets.catalog':
       // @Remote('catalog') catalog(signal?) — zero parameters, so args is {}.
       return { namespace: 'permissionPresets', method: 'catalog', args: {} }
+    case 'commands.execute': {
+      // @Remote('execute') execute(agentId, line, submittedAttachments, signal?)
+      // — the descriptor's wire names are `agentId`, `line` and
+      // `submittedAttachments`; the session id IS the agent id inside a
+      // composition whose agents are one-per-session. The panel speaks
+      // `sessionId`, so the translation lives here.
+      // `dsh-permission-presets` registers `/permission <preset>`, which calls
+      // `apply(agent.session, …)` and therefore switches the RUNNING session
+      // (rc.1 exposes no `session.setPermission`).
+      const command = (call.payload ?? {}) as { sessionId?: unknown; line?: unknown }
+      return {
+        namespace: 'commands',
+        method: 'execute',
+        args: {
+          agentId: command.sessionId,
+          line: command.line,
+          submittedAttachments: [],
+        },
+      }
+    }
     case 'settings.describe':
       // @Remote('describe') describe(signal?) — ZERO parameters. It returns
       // every registered namespace at once ({writable, hasDocument,
@@ -672,10 +691,39 @@ function invokeTarget(call: HostRpcCall): InvokeTarget | { readonly error: HostR
       // is read client-side from namespaces[].ns === 'permission'. Verified
       // against dsh-api-settings-controller's remote descriptor: parameters:[].
       return { namespace: 'settings', method: 'describe', args: {} }
-    case 'settings.mutate':
-      // @Remote('mutate') mutate({ns, ops, expectedRevision}, signal?) — the
-      // panel payload IS the Remote's args object, not a `{request}` wrapper.
-      return { namespace: 'settings', method: 'mutate', args: call.payload }
+    case 'workspace.archiveSession':
+      // @Remote('archiveSession') archiveSession({sessionId, stopActivity?}, …)
+      // — "Hide one known Session from Workspace grouping surfaces." Passing
+      // `stopActivity: true` stops its running turn instead of failing with
+      // `workspace/session-active`.
+      return {
+        namespace: 'workspace',
+        method: 'archiveSession',
+        args: { request: call.payload },
+      }
+    case 'fileUploads.upload': {
+      // @Remote('upload') upload(agent, request, signal?) — `agent` is declared
+      // with `scope: { context: 'agent', wire: 'agentId' }`, so the gateway
+      // REQUIRES `agentId` in the args and rejects a bare `{request}` with
+      // `arguments-invalid`. The panel speaks `sessionId` (the agent id in this
+      // composition), so the translation belongs here.
+      const upload = (call.payload ?? {}) as {
+        sessionId?: unknown
+        data?: unknown
+        name?: unknown
+      }
+      return {
+        namespace: 'fileUploads',
+        method: 'upload',
+        args: {
+          agentId: upload.sessionId,
+          request: {
+            data: upload.data,
+            ...upload.name === undefined ? {} : { name: upload.name },
+          },
+        },
+      }
+    }
     default:
       return {
         error: {

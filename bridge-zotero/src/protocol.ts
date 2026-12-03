@@ -158,8 +158,6 @@ export const PANEL_RPC_METHODS = [
   'session.cancel',
   // Read the stored message history of a session.
   'session.history',
-  // Read the current lifecycle state of a session.
-  'session.state',
   // Read the provider/model catalog and the default selection.
   'session.modelCatalog',
   // Select the provider/model (and optional reasoning effort) for a session.
@@ -170,12 +168,18 @@ export const PANEL_RPC_METHODS = [
   'context.share',
   // List the permission presets usable as the new-session default.
   'permissionPresets.catalog',
+  // Switch THIS session's permission preset (dsh-browser uses the same call).
+  // rc.1 has no `session.setPermission`; the Host exposes `/permission <preset>`
+  // as a slash command instead, which applies to the RUNNING session.
+  'commands.execute',
+  // Hide one known session from the workspace grouping surfaces. This is what
+  // the official Web UI's session "delete" does — rc.1 has no destructive
+  // session delete at all, and archiving is reversible.
+  'workspace.archiveSession',
   // Describe the `permission` settings namespace (revision + value).
   'settings.describe',
-  // Mutate the `permission` settings namespace (new-session default only).
-  'settings.mutate',
-  // Return the host webapp URL the panel can link to.
-  'web.advertisedUrl',
+  // Persist one encoded file upload and stage its receipt for a later prompt.
+  'fileUploads.upload',
 ] as const
 
 /** Literal union of every method in {@link PANEL_RPC_METHODS}. */

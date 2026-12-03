@@ -167,6 +167,13 @@
     var legacyPorts = opts.legacyPorts || proto.LEGACY_BRIDGE_PORTS;
     var rememberedUrl = opts.rememberedUrl;
     var onFound = opts.onFound;
+    // When supplied, discovery is PRIVATE-ONLY: it connects to the extension's
+    // own background dsh and NEVER falls through to a shared desktop instance.
+    // The provider returns `{wsUrl, httpUrl, token}` (or null while the child
+    // is still booting); a null answer means "not ready yet", not "scan ports".
+    var privateUrlProvider = typeof opts.privateUrlProvider === 'function'
+      ? opts.privateUrlProvider
+      : null;
 
     /**
      * Probe one config URL. Always settles: resolves to the validated payload
@@ -238,9 +245,35 @@
     /**
      * Probe candidates in plan order and return the first valid answer.
      *
+     * With a `privateUrlProvider`, the private instance is the ONLY target:
+     * a ready provider yields its ws URL directly; a null provider yields
+     * `undefined` (not ready) with no port scan, so discovery can never attach
+     * to the user's desktop dsh.
+     *
      * @returns {Promise<object|undefined>} payload or undefined.
      */
     async function discover() {
+      if (privateUrlProvider !== null) {
+        var info = privateUrlProvider();
+        if (!info || typeof info.wsUrl !== 'string' || info.wsUrl === '') {
+          log('dsh-zotero: private dsh not ready yet');
+          return undefined;
+        }
+        if (!proto.isLoopbackBridgeUrl(info.wsUrl)) {
+          log('dsh-zotero: private dsh wsUrl rejected (not loopback): ' + String(info.wsUrl));
+          return undefined;
+        }
+        var payload = { wsUrl: info.wsUrl, beacon: false };
+        if (typeof onFound === 'function') {
+          try {
+            onFound(info.httpUrl || info.wsUrl, payload);
+          } catch (_error) {
+            // a persistence hook must never break discovery
+          }
+        }
+        return payload;
+      }
+
       var candidates = planDiscovery({
         rememberedUrl: rememberedUrl,
         beaconPorts: beaconPorts,

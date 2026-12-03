@@ -435,15 +435,15 @@ describe('PANEL_RPC_METHODS', () => {
       'session.prompt',
       'session.cancel',
       'session.history',
-      'session.state',
       'session.modelCatalog',
       'session.selectModel',
       'session.projections',
       'context.share',
       'permissionPresets.catalog',
+      'commands.execute',
+      'workspace.archiveSession',
       'settings.describe',
-      'settings.mutate',
-      'web.advertisedUrl',
+      'fileUploads.upload',
     ])
     expect(PANEL_RPC_METHODS).toHaveLength(PANEL_RPC_METHODS.length)
     expect(PANEL_RPC_METHODS.length).toBe(14)
@@ -453,10 +453,11 @@ describe('PANEL_RPC_METHODS', () => {
   it('accepts exactly the whitelisted method names', () => {
     for (const method of [
       'session.list', 'session.create', 'session.prompt', 'session.cancel',
-      'session.history', 'session.state', 'session.modelCatalog',
+      'session.history', 'session.modelCatalog',
       'session.selectModel', 'session.projections', 'context.share',
-      'permissionPresets.catalog', 'settings.describe', 'settings.mutate',
-      'web.advertisedUrl',
+      'permissionPresets.catalog', 'commands.execute',
+      'workspace.archiveSession',
+      'settings.describe', 'fileUploads.upload',
     ] as const) {
       expect(isPanelRpcMethod(method)).toBe(true)
     }
