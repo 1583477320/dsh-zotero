@@ -411,6 +411,16 @@ async function startPrivateDsh() {
       } catch (error) {
         log('private-dsh: seeding failed: ' + messageOf(error));
       }
+      // One-time migration: an older build pinned the panel fallback to
+      // magpie/workbuddy, and session.selectModel persists the deployment
+      // default — so that pin rewrote what NEW sessions would use. Undo it
+      // once (marker file) so existing installs immediately default to the
+      // account route; later deliberate choices are never reverted.
+      try {
+        await migrateMagpieDefault(paths.homeDir);
+      } catch (migrateError) {
+        log('private-dsh: default-model migration failed: ' + messageOf(migrateError));
+      }
       // The private web profile must be able to import `dsh-zotero-bridge`.
       // The XPI carries the bundle; install it into the profile's node_modules
       // so no local checkout (and no pnpm install) is required.
@@ -1635,6 +1645,43 @@ function unmountPanelShellForWindow(win) {
   }
 }
 
+
+/**
+ * One-time fix for installs where the panel's old magpie fallback became the
+ * deployment default. Runs once per private home (marker file) so a model the
+ * user later picks on purpose is never rewritten on the next start.
+ *
+ * @param {string} homeDir - the private home.
+ * @returns {Promise<void>}
+ */
+async function migrateMagpieDefault(homeDir) {
+  var marker = homeDir + '\\.default-model-migrated';
+  if (await IOUtils.exists(marker)) return;
+  var path = homeDir + '\\profiles\\web\\cordis.patch.yml';
+  if (!(await IOUtils.exists(path))) {
+    await IOUtils.writeUTF8(marker, '1');
+    return;
+  }
+  var text = await IOUtils.readUTF8(path);
+  var changed = false;
+  var out = text.replace(
+    /(- id: agent-default-model[^\n]*\n\s*config:\n)((?:\s+(?!- id:)[^\n]*\n)*)/g,
+    function (whole, head, body) {
+      var isOldFallback = /provider:\s*magpie\s*$/m.test(body)
+        && /model:\s*workbuddy\/deepseek-v4\.1-flash\s*$/m.test(body);
+      if (!isOldFallback) return whole;
+      changed = true;
+      var rewritten = body.replace(/^(\s+)provider:.*$/m, '$1provider: deepseek-account');
+      rewritten = rewritten.replace(/^(\s+)model:.*$/m, '$1model: deepseek-flash');
+      return head + rewritten;
+    },
+  );
+  if (changed) {
+    await IOUtils.writeUTF8(path, out);
+    log('private-dsh: migrated the magpie fallback default to the account route');
+  }
+  await IOUtils.writeUTF8(marker, '1');
+}
 
 /**
  * Mirror the official DeepSeek API key from the desktop home into the private

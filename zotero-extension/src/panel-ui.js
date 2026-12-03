@@ -4266,26 +4266,28 @@
      * part may be the empty string as long as content is non-empty.
      */
     /**
-     * The route the private dsh can actually reach. The Zotero home carries no
-     * DeepSeek credential, so any `deepseek-official` selection fails every
-     * request; the magpie gateway (already seeded from the desktop settings)
-     * is the working alternative.
+     * The route this private dsh always has available: the DeepSeek **account**.
+     * It is signed in via the grant seeded from the desktop home, so it needs
+     * no API key. (The old fallback was `magpie/workbuddy/deepseek-v4.1-flash`;
+     * because `session.selectModel` also persists the deployment default, that
+     * pin was silently rewriting every NEW session's default to magpie.)
      */
     var FALLBACK_MODEL = {
-      provider: 'magpie',
-      model: 'workbuddy/deepseek-v4.1-flash',
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
       reasoningEffort: 'off',
     };
 
     /**
      * Pin the session onto a model route this dsh can actually serve.
      *
-     * A session keeps whatever route it was created with, and the private
-     * home's inherited default (`deepseek-official`) has no credential — so
-     * the first prompt of such a session would fail with a 550 forever. This
-     * switches to {@link FALLBACK_MODEL} once per session when the current
-     * selection is not on a working provider. Failures are logged and never
-     * block the send: the prompt then reports its own error.
+     * A session keeps whatever route it was created with, and a
+     * `deepseek-official` selection on a home without that credential fails
+     * every request. This switches to {@link FALLBACK_MODEL} (the account
+     * route) once per session. `session.selectModel` also persists the
+     * deployment default, so the pin keeps NEW sessions on the account route
+     * as well. Failures are logged and never block the send: the prompt then
+     * reports its own error.
      *
      * @param {string} sessionId - the session about to receive a prompt.
      * @returns {Promise<void>}

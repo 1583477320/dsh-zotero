@@ -18,7 +18,7 @@ dsh gets **12 Zotero tools** over a token-authenticated WebSocket; the sidebar p
 
 ## What it can do
 
-**Sidebar chat**: sessions (with archiving), model and reasoning-strength selection, permission mode switching (read-only / workspace-write / full access), file attachments, Markdown (headings, tables, code blocks) and math-formula rendering. Selecting text in the reader attaches it as a quote to your next message.
+**Sidebar chat**: sessions (with archiving), model and reasoning-strength selection (new sessions default to the **DeepSeek account model**, no API key needed), permission mode switching (read-only / workspace-write / full access), file attachments, Markdown (headings, tables, code blocks) and math-formula rendering. Selecting text in the reader attaches it as a quote to your next message.
 
 **Let dsh operate the library** — the model calls these directly in conversation:
 

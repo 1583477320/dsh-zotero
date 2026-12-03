@@ -1550,6 +1550,65 @@ test('a throwing event handler is isolated and later deltas still apply', async 
   assert.ok(assistant[0].textContent.includes('still alive'));
 });
 
+test('a session on deepseek-official is pinned to the account route before sending', async () => {
+  // The pin used to target magpie/workbuddy. Because session.selectModel also
+  // persists the DEPLOYMENT default, every such pin was silently rewriting what
+  // NEW sessions would use — the user would switch to the account model and the
+  // next 新对话 would come back as magpie again.
+  const f = setup({
+    script: controlsScript({
+      'session.projections': () => projectionsFixture({
+        modelSelection: {
+          next: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          lastUsed: null,
+        },
+      }),
+      'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    }),
+  });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.input.value = 'hi';
+  els.send.dispatch('command');
+  await flush();
+
+  const pins = callsWith(f, 'session.selectModel');
+  assert.equal(pins.length, 1, 'the unusable session is pinned once');
+  assert.deepEqual(pins[0].payload, {
+    sessionId: 's1',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'off',
+  }, 'the account route is the pin — it needs no API key and becomes the new-session default');
+  assert.equal(callsWith(f, 'session.prompt').length, 1, 'the prompt still goes out');
+});
+
+test('a session already on the account route is left alone', async () => {
+  const f = setup({
+    script: controlsScript({
+      'session.projections': () => projectionsFixture({
+        modelSelection: {
+          next: { provider: 'deepseek-account', model: 'deepseek-flash' },
+          lastUsed: null,
+        },
+      }),
+      'session.modelCatalog': MODEL_CATALOG_FIXTURE,
+    }),
+  });
+  await f.ui.render();
+  await flush();
+
+  const els = f.ui.getElements();
+  els.input.value = 'hi';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.equal(callsWith(f, 'session.selectModel').length, 0, 'no redundant pin');
+  assert.equal(callsWith(f, 'session.prompt').length, 1);
+});
+
 test('a model failure is reported instead of silently dropping the empty bubble', async () => {
   // The bug: llm/retry was swallowed and stream `end` dropped the empty bubble,
   // so a broken model looked like a dead panel with no explanation.

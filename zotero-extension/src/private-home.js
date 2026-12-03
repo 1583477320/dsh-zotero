@@ -39,16 +39,17 @@
   ].join('\n');
 
   /**
-   * Force the private instance onto the same model route the desktop uses
-   * (the magpie provider block the copied patch already declares). Appended
-   * LAST so it wins over whatever default the copied web patch carried
-   * (`deepseek-official` has no key inside the private home).
+   * The deployment default model for the private instance: the DeepSeek
+   * **account** route. It is signed in via the copied `deepseek-account-platform`
+   * grant and needs no API key, so a fresh install can answer immediately.
+   * Appended LAST so it wins over whatever default the copied desktop patch
+   * carried.
    */
   var DEFAULT_MODEL_ROW = [
     '- id: agent-default-model',
     '  config:',
-    '    provider: magpie',
-    '    model: workbuddy/deepseek-v4.1-flash',
+    '    provider: deepseek-account',
+    '    model: deepseek-flash',
     '    reasoningEffort: off',
   ].join('\n');
 
@@ -153,10 +154,9 @@
       + BRIDGE_PATCH_ROW + '\n'
       + DEFAULT_MODEL_ROW + '\n';
     // The copied patch may already carry one or more `agent-default-model`
-    // blocks pointing at a provider with no key inside the private home
-    // (`deepseek-official`). The loader keeps the FIRST block for a given id,
-    // so trailing our magpie row does not win — rewrite every existing block's
-    // provider/model fields in place instead.
+    // blocks (the desktop's last selection). The loader keeps the FIRST block
+    // for a given id, so trailing our account row might not win — rewrite every
+    // existing block's provider/model fields to the account route in place.
     patch = patch.replace(
       /(- id: agent-default-model[^\n]*\n\s*config:\n)((?:\s+(?!- id:)[^\n]*\n)*)/g,
       function (whole, head, body) {
@@ -164,11 +164,11 @@
         var hasModel = /^\s+model:/m.test(body);
         var rewritten = head
           + (hasProvider
-            ? body.replace(/^(\s+)provider:.*$/m, '$1provider: magpie')
-            : body + '    provider: magpie\n')
+            ? body.replace(/^(\s+)provider:.*$/m, '$1provider: deepseek-account')
+            : body + '    provider: deepseek-account\n')
           + '';
-        if (!hasModel) rewritten += '    model: workbuddy/deepseek-v4.1-flash\n';
-        else rewritten = rewritten.replace(/^(\s+)model:.*$/m, '$1model: workbuddy/deepseek-v4.1-flash');
+        if (!hasModel) rewritten += '    model: deepseek-flash\n';
+        else rewritten = rewritten.replace(/^(\s+)model:.*$/m, '$1model: deepseek-flash');
         return rewritten;
       },
     );

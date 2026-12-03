@@ -162,7 +162,7 @@ test('ensureHome seeds profile files, copies config, and appends the bridge row'
   const patch = io.files.get('C:/home/profiles/web/cordis.patch.yml')
   assert.ok(patch.includes('llm-pi-ai'), 'provider patch carried over')
   assert.ok(patch.includes('dsh-zotero-bridge'), 'bridge row appended')
-  assert.ok(patch.includes('provider: magpie'), 'model default forced onto the magpie route')
+  assert.ok(patch.includes('provider: deepseek-account'), 'model default is the DeepSeek account route')
 })
 
 test('ensureHome is idempotent when the profile and credentials already exist', async () => {
