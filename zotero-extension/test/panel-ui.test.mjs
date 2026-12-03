@@ -974,7 +974,7 @@ function modelRow(fixture, modelId, effort) {
 /** The reasoning-effort row under one model (`''` is the provider default). */
 function effortRow(fixture, modelId, effort) {
   const menu = fixture.ui.getElements().modelMenu;
-  const rows = findByClass(menu, 'dsh-ui-control-effort');
+  const rows = findByClass(menu, 'dsh-ui-effort-chip');
   const row = rows.find((candidate) =>
     candidate.getAttribute('data-model-id') === modelId
     && (candidate.getAttribute('data-effort') || '') === (effort || ''));
@@ -3317,7 +3317,15 @@ test('the model chip paints the catalog default before the menu is ever opened',
     ['deepseek-chat', 'deepseek-reasoner', 'gpt-5']);
   assert.equal(models.every((node) => node.getAttribute('role') === 'option'), true);
 
-  const efforts = findByClass(els.modelMenu, 'dsh-ui-control-effort');
+  // Two tiers: the model list scrolls in the upper tier, the reasoning chips
+  // stay pinned in the lower tier.
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-model-list').length, 1,
+    'upper tier holds the models and scrolls');
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-effort-bar').length, 1,
+    'lower tier pins the reasoning chips');
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-effort-chips').length, 1);
+
+  const efforts = findByClass(els.modelMenu, 'dsh-ui-effort-chip');
   assert.equal(efforts.length, 2, 'only the active model\'s effort levels are listed');
   assert.deepEqual(
     [...new Set(efforts.map((node) => node.getAttribute('data-model-id')))],
@@ -3362,7 +3370,9 @@ test('a non-reasoning model shows no reasoning section at all', async () => {
     .map((node) => node.textContent);
   assert.deepEqual(titles, ['DeepSeek', 'OpenAI'],
     'no 推理强度 heading when the active model has no efforts');
-  assert.equal(findByClass(els.modelMenu, 'dsh-ui-control-effort').length, 0);
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-effort-chip').length, 0);
+  assert.equal(findByClass(els.modelMenu, 'dsh-ui-effort-bar').length, 0,
+    'no lower tier at all for a non-reasoning model');
 });
 
 test('choosing another model sends the exact selectModel payload and repaints the chip', async () => {

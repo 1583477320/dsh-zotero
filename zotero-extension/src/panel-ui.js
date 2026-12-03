@@ -1812,12 +1812,48 @@
     '  content: " · " attr(data-default-label);',
     '  color: var(--muted); font-size: 10px; font-weight: 400;',
     '}',
-    // Reasoning rows sit in their own 推理强度 section, aligned with the
-    // model rows (they used to be indented as children of each model).
-    '.dsh-ui-control-effort {',
-    '  padding-top: 3px; padding-bottom: 3px;',
-    '  font-size: 11.5px;',
+    // -- two-tier model menu --------------------------------------------------
+    // Upper tier: models, scrolling independently. Lower tier: reasoning
+    // chips for the active route, pinned under a divider. Effort rows used to
+    // nest under EVERY model, which made the menu ~5x taller than the list.
+    '.dsh-ui-model-menu {',
+    '  display: flex; flex-direction: column;',
+    '  max-height: 340px; overflow: hidden;',
+    '  padding: 4px 4px 0 4px;',
     '}',
+    '.dsh-ui-model-list {',
+    '  flex: 1 1 auto; min-height: 0;',
+    '  overflow-y: auto; overflow-x: hidden;',
+    '  overscroll-behavior: contain;',
+    '}',
+    '.dsh-ui-effort-bar {',
+    '  flex: 0 0 auto; margin-top: 4px;',
+    '  border-top: 1px solid var(--line);',
+    '  background-color: var(--surface);',
+    '  padding: 4px 0 6px;',
+    '}',
+    '.dsh-ui-effort-chips {',
+    '  display: flex; flex-wrap: wrap; gap: 5px;',
+    '  padding: 0 5px;',
+    '}',
+    '.dsh-ui-effort-chip {',
+    '  -moz-appearance: none; appearance: none; font-family: inherit;',
+    '  font-size: 11px; font-weight: 600; padding: 4px 10px;',
+    '  border-radius: 999px; cursor: pointer; white-space: nowrap;',
+    '  text-align: center; box-sizing: border-box;',
+    '  background-color: var(--canvas-deep); color: var(--ink);',
+    '  border: 1px solid var(--line);',
+    '}',
+    '.dsh-ui-effort-chip:hover:not(:disabled) { background-color: var(--blue-wash); }',
+    '.dsh-ui-effort-chip[dsh-selected="true"] {',
+    '  background-color: var(--blue-soft); border-color: var(--blue);',
+    '  color: var(--blue-ink);',
+    '}',
+    '.dsh-ui-effort-chip[dsh-default="true"]::after {',
+    '  content: " · " attr(data-default-label);',
+    '  color: var(--muted); font-size: 10px; font-weight: 400;',
+    '}',
+    '.dsh-ui-effort-chip:disabled { color: var(--faint); cursor: default; }',
     '.dsh-ui-control-footnote {',
     '  color: var(--muted); font-size: 10px; line-height: 1.45;',
     '  padding: 6px 7px 4px 7px; margin-top: 3px;',
@@ -5727,8 +5763,8 @@
       return row;
     }
 
-    /** Reasoning rows for one model, appended to the menu's 推理强度 section. */
-    function appendEffortRows(provider, model, current) {
+    /** Reasoning chips for one model, appended to the menu's bottom tier. */
+    function appendEffortChips(provider, model, current, target) {
       var reasoning = model.reasoning;
       if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return;
       var onCurrentRoute = current !== null && current.provider === provider
@@ -5736,10 +5772,10 @@
       var effective = onCurrentRoute ? effectiveEffortOf(current, model) : '';
       var defaultEffort = nonEmptyString(reasoning.defaultEffort) || '';
       var defaultCopy = stringFrom('defaultReasoning', 'Default');
-      // No advertised defaultEffort → the empty-effort row IS the default.
+      // No advertised defaultEffort → the empty-effort chip IS the default.
       if (defaultEffort === '') {
-        modelMenuEl.appendChild(buildControlRow({
-          className: 'dsh-ui-control-row dsh-ui-control-effort',
+        target.appendChild(buildControlRow({
+          className: 'dsh-ui-effort-chip',
           label: defaultCopy,
           provider: provider,
           modelId: model.id,
@@ -5755,8 +5791,8 @@
         if (!effort || nonEmptyString(effort.id) === null) continue;
         var label = nonEmptyString(effort.name) !== null ? effort.name : effort.id;
         var isDefault = effort.id === defaultEffort;
-        modelMenuEl.appendChild(buildControlRow({
-          className: 'dsh-ui-control-row dsh-ui-control-effort',
+        target.appendChild(buildControlRow({
+          className: 'dsh-ui-effort-chip',
           label: label,
           provider: provider,
           modelId: model.id,
@@ -5771,7 +5807,12 @@
       }
     }
 
-    /** Paint group titles, model rows, then a 推理强度 section for the route. */
+    /**
+     * Two-tier model menu: the model list scrolls in the upper tier, the
+     * reasoning levels sit in a pinned lower tier (omitted for models without
+     * reasoning). Nesting effort rows under every model made the menu ~5x
+     * taller than the model list itself.
+     */
     function renderModelMenu(catalog) {
       if (!modelMenuEl) return;
       try {
@@ -5790,13 +5831,15 @@
       }
       var manyGroups = groups.length > 1;
       var current = effectiveModelSelection();
+      // -- upper tier: models -------------------------------------------------
+      var listEl = htmlNode('div', 'dsh-ui-model-list');
       for (var g = 0; g < groups.length; g++) {
         var group = groups[g];
         if (!group || !Array.isArray(group.models)) continue;
         if (manyGroups) {
           var title = htmlNode('div', 'dsh-ui-control-group-title');
           title.textContent = nonEmptyString(group.name) !== null ? group.name : String(group.id);
-          modelMenuEl.appendChild(title);
+          listEl.appendChild(title);
         }
         for (var m = 0; m < group.models.length; m++) {
           var model = group.models[m];
@@ -5806,29 +5849,33 @@
           // Capture the route per iteration: `group`/`model` are `var`s in
           // the enclosing loops and would otherwise all resolve to the last
           // entry by the time a click arrives.
-          (function (providerId, modelId) {
-            modelMenuEl.appendChild(buildControlRow({
+          (function (providerId, modelId, isSelected, modelName) {
+            listEl.appendChild(buildControlRow({
               className: 'dsh-ui-control-row dsh-ui-control-model',
-              label: nonEmptyString(model.name) !== null ? model.name : modelId,
+              label: modelName,
               provider: providerId,
               modelId: modelId,
-              selected: selected,
+              selected: isSelected,
               onClick: function () { void chooseModelRoute(providerId, modelId); },
             }));
-          })(group.id, model.id);
+          })(group.id, model.id, selected,
+            nonEmptyString(model.name) !== null ? model.name : model.id);
         }
       }
-      // Reasoning levels get their own section at the bottom of the menu,
-      // scoped to the route the user is actually on. Nesting them under every
-      // model row made the menu ~5x taller than the model list itself.
+      modelMenuEl.appendChild(listEl);
+      // -- lower tier: reasoning for the active route -------------------------
       if (current !== null) {
         var option = modelOptionOf(current.provider, current.model);
         var reasoning = option === null ? null : option.model.reasoning;
         if (reasoning && Array.isArray(reasoning.efforts) && reasoning.efforts.length > 0) {
+          var bar = htmlNode('div', 'dsh-ui-effort-bar');
           var effortTitle = htmlNode('div', 'dsh-ui-control-group-title');
           effortTitle.textContent = stringFrom('modelReasoning', 'Reasoning');
-          modelMenuEl.appendChild(effortTitle);
-          appendEffortRows(current.provider, option.model, current);
+          bar.appendChild(effortTitle);
+          var chips = htmlNode('div', 'dsh-ui-effort-chips');
+          appendEffortChips(current.provider, option.model, current, chips);
+          bar.appendChild(chips);
+          modelMenuEl.appendChild(bar);
         }
       }
     }
@@ -6274,7 +6321,7 @@
       // that hangs above its anchor in the below-box controls row.
       modelControlEl = htmlNode('div', 'dsh-ui-control-wrap dsh-ui-model-wrap');
       modelChipEl = htmlNode('button', 'dsh-ui-model');
-      modelMenuEl = htmlNode('div', 'dsh-ui-control-menu');
+      modelMenuEl = htmlNode('div', 'dsh-ui-control-menu dsh-ui-model-menu');
       modelChipEl.setAttribute('type', 'button');
       modelChipEl.setAttribute('role', 'button');
       modelChipEl.setAttribute('aria-haspopup', 'listbox');
