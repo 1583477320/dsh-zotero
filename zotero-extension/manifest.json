@@ -8,7 +8,7 @@
   "applications": {
     "zotero": {
       "id": "dsh-zotero@yuelei.github.io",
-      "update_url": "https://raw.githubusercontent.com/1583477320/dsh-zotero/main/update.json",
+      "update_url": "https://1583477320.github.io/dsh-zotero/update.json",
       "strict_min_version": "10.0",
       "strict_max_version": "11.*"
     }
