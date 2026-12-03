@@ -1705,6 +1705,19 @@ test('a model failure is reported instead of silently dropping the empty bubble'
   })
   await flush()
 
+  // Stream `end` only closes that message's stream. The TURN terminal is what
+  // reports the failure (and reverts the composer).
+  f.panelClient.emit({
+    rpcId: 'ev3',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/end', seq: 2, time: 2, data: {} },
+    },
+  })
+  await flush()
+
   assert.equal(els.status.textContent, '模型调用失败：DeepSeek Messages request failed (550)',
     'the user finally sees why nothing answered')
   assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 0,
@@ -1744,11 +1757,76 @@ test('a run that produces text never shows a model error', async () => {
   })
   await flush()
 
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true',
+    'stream end closes the bubble but does NOT end the turn')
+
+  f.panelClient.emit({
+    rpcId: 'e4',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/end', seq: 1, time: 1, data: {} },
+    },
+  })
+  await flush()
+
   assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 1,
     'the answered bubble survives')
   assert.equal(/模型/.test(els.status.textContent), false,
     'no model-error status when text arrived')
+  assert.equal(els.send.getAttribute('dsh-stop'), null, 'the turn terminal reverts the button')
 })
+
+test('a tool-calling turn with an empty first stream never shows a model error', async () => {
+  // Real sequence from a session log: turn/start → assistant-message #1 is a
+  // tool call (stream start/end, zero text) → more tool steps → final message
+  // with text → turn/end. Stream `end` used to finish the run after step 1,
+  // flashing 「模型未返回任何内容」 while the real answer was still coming.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'hello';
+  els.send.dispatch('command');
+  await flush();
+
+  // Step 1: tool-call assistant message, no text deltas.
+  f.panelClient.emit({ rpcId: 'a', method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start' } } });
+  await flush();
+  f.panelClient.emit({ rpcId: 'b', method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'end' } } });
+  await flush();
+  assert.equal(els.status.textContent, '', 'no error after the empty first stream');
+  assert.equal(els.send.getAttribute('dsh-stop'), 'true', 'the turn is still running');
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 0,
+    'the tool-call-only bubble is dropped');
+
+  // Final step: text.
+  f.panelClient.emit({ rpcId: 'c', method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start' } } });
+  await flush();
+  f.panelClient.emit({ rpcId: 'd', method: 'session/assistant-stream',
+    payload: { sessionId: 's1',
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'the answer' } } } });
+  await flush();
+  f.panelClient.emit({ rpcId: 'e', method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'end' } } });
+  await flush();
+  assert.equal(els.status.textContent, '', 'still no error');
+
+  // The real terminal.
+  f.panelClient.emit({ rpcId: 'f', method: 'session/event', payload: {
+    type: 'session/event', sessionId: 's1',
+    event: { type: 'turn/end', seq: 2, time: 2, data: {} } } });
+  await flush();
+
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 1);
+  assert.equal(els.send.getAttribute('dsh-stop'), null);
+  assert.equal(els.status.textContent, '');
+});
 
 test('stop button: during a run it calls session.cancel and reverts on a terminal state', async () => {
   const f = setup();

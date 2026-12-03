@@ -4041,6 +4041,13 @@
         }
         next.push(historyRow);
       }
+      // Invariant: an EMPTY durable snapshot can never be a superset of a
+      // live transcript we already hold. `turn/end` can be delivered just
+      // before the session JSONL is flushed (the log mtime lands on the turn
+      // end), and applying a momentarily-empty history erased the finished
+      // conversation. Session switches clear `messages` first, so a genuinely
+      // empty session still lands here.
+      if (next.length === 0 && messages.length > 0) return;
       messages = next;
       messageNodes = [];
       if (result && typeof result === 'object' && !Array.isArray(result)) {
@@ -4723,6 +4730,28 @@
 
     // -- streaming -----------------------------------------------------------
 
+    /**
+     * Close ONE assistant-message stream without ending the run. A turn that
+     * calls tools emits a separate assistant-stream per step, and the
+     * tool-call steps carry no text deltas — dropping the empty bubble and
+     * returning the composer here used to flash 「模型未返回任何内容」 while the
+     * turn was still going. The run ends on `turn/end` or `state running:false`.
+     */
+    function endStreamBubble() {
+      streamActive = false;
+      if (messages.length > 0) {
+        var last = messages[messages.length - 1];
+        if (last.role === 'assistant' && last.text === '') {
+          // A tool-call-only step left a blank bubble; remove it.
+          messages.pop();
+          streamBubbleIndex = -1;
+          renderAllMessages();
+          return;
+        }
+      }
+      streamBubbleIndex = -1;
+    }
+
     /** Start (or restart) the transient assistant bubble for a live attempt. */
     function beginStreamBubble() {
       if (streamActive && streamBubbleIndex >= 0
@@ -4826,7 +4855,12 @@
         return;
       }
       if (frame.type === 'end') {
-        finishRun();
+        // This ends ONE assistant-message stream, not the turn. A turn that
+        // calls tools emits a separate assistant-stream per step (the tool-call
+        // steps have zero text deltas), and finishing the run here produced a
+        // phantom 「模型未返回任何内容」 followed by the real answer. Only
+        // `turn/end` or `session/state running:false` end the run.
+        endStreamBubble();
         return;
       }
       if (frame.type === 'chunk') {
