@@ -395,6 +395,12 @@
       notReady: '连接尚未就绪，请稍候…',
       waitingBridge: '等待 dsh 桥连接…',
       disconnected: '连接已断开，正在重连…',
+      // Why the private background dsh never came up (shown instead of the
+      // generic reconnecting text; keys are matched against bootstrap's
+      // _supervisorError strings).
+      supervisorLauncherMissing: '未找到 DSH 启动器：请安装 DeepSeek Harness 桌面端，确保 dsh.cmd 在 PATH 中，然后重启 Zotero',
+      supervisorSpawnFailed: '后台 dsh 启动失败（已退出）。请查看 Zotero 调试日志：帮助 → 调试输出日志',
+      supervisorUnavailable: '无法启动后台 dsh：Subprocess 模块不可用（Zotero 版本过低？）',
       noSession: '暂无可用会话',
       sessionListFailed: '加载会话列表失败',
       sessionCreateFailed: '创建会话失败',
@@ -489,6 +495,12 @@
       notReady: 'Bridge not ready yet; please wait…',
       waitingBridge: 'Waiting for the dsh bridge…',
       disconnected: 'Disconnected; reconnecting…',
+      // Why the private background dsh never came up (shown instead of the
+      // generic reconnecting text; keys are matched against bootstrap's
+      // _supervisorError strings).
+      supervisorLauncherMissing: 'DSH launcher not found: install the DeepSeek Harness desktop app, make sure dsh.cmd is on PATH, then restart Zotero',
+      supervisorSpawnFailed: 'The background dsh failed to start (it exited). See the Zotero debug log: Help → Debug Output Logging',
+      supervisorUnavailable: 'Cannot start the background dsh: the Subprocess module is unavailable (Zotero too old?)',
       noSession: 'No session available',
       sessionListFailed: 'Failed to load the session list',
       sessionCreateFailed: 'Failed to create a session',
@@ -2130,6 +2142,10 @@
     var getBridgeState = typeof opts.getBridgeState === 'function'
       ? opts.getBridgeState
       : function () { return 'idle'; };
+    /** `() => string`: why the background dsh never came up (empty = unknown). */
+    var getSupervisorError = typeof opts.getSupervisorError === 'function'
+      ? opts.getSupervisorError
+      : function () { return ''; };
     var now = typeof opts.now === 'function' ? opts.now : function () { return Date.now(); };
     var saveSessionId = typeof opts.saveSessionId === 'function'
       ? opts.saveSessionId
@@ -3512,6 +3528,28 @@
         headingEl.style.display = currentTitle === '' ? 'none' : '';
     }
 
+    /**
+     * Translate a bootstrap `_supervisorError` into a message a user can act
+     * on. Known causes get localized copy; anything else is shown verbatim so
+     * a new failure mode is never hidden behind the generic reconnecting text.
+     *
+     * @param {string} reason - raw error string from the supervisor.
+     * @returns {string} user-facing text, or '' when there is no reason.
+     */
+    function supervisorErrorText(reason) {
+      if (typeof reason !== 'string' || reason === '') return '';
+      if (/launcher not found/i.test(reason)) {
+        return stringFrom('supervisorLauncherMissing', reason);
+      }
+      if (/exited|spawn|cannot call/i.test(reason)) {
+        return stringFrom('supervisorSpawnFailed', reason);
+      }
+      if (/Subprocess module|supervisor modules/i.test(reason)) {
+        return stringFrom('supervisorUnavailable', reason);
+      }
+      return reason;
+    }
+
     /** Show/hide the disconnect banner for the current bridge state. */
     function updateBanner() {
       if (!bannerEl) return;
@@ -3519,7 +3557,12 @@
       // leaves ready (connecting / authenticating / stopped).
       var show = bridgeState !== 'ready' && bridgeState !== 'idle';
       try {
-        bannerEl.textContent = stringFrom('disconnected', 'Disconnected; reconnecting…');
+        var reason = supervisorErrorText(getSupervisorError());
+        bannerEl.textContent = reason !== ''
+          ? reason
+          : stringFrom('disconnected', 'Disconnected; reconnecting…');
+        // The full raw error stays on hover for support/debugging.
+        try { bannerEl.setAttribute('tooltiptext', reason); } catch (_tooltipError) {}
         if (show) {
           bannerEl.removeAttribute('collapsed');
           bannerEl.style.display = '';

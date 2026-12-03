@@ -1455,6 +1455,9 @@ function mountPanelUiForWindow(win) {
         log(message);
       },
       getBridgeState: panelBridgeState,
+      // The panel shows this instead of the generic "reconnecting" banner when
+      // the private dsh never came up (e.g. DSH desktop missing from PATH).
+      getSupervisorError: function () { return _supervisorError; },
       now: function () {
         return Date.now();
       },

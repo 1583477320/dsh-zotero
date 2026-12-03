@@ -767,6 +767,9 @@ function setup(options = {}) {
     getBridgeState() {
       return bridgeClient.state;
     },
+    getSupervisorError() {
+      return options.supervisorError ?? '';
+    },
     now() {
       return 1000;
     },
@@ -3243,6 +3246,34 @@ test('the model chip is anchored in the composer and starts at 「选择模型�
   assert.equal(els.permissionControl.getAttribute('collapsed'), 'true');
   assert.equal(els.permissionMenu.style.display, 'none');
   assert.equal(els.permissionChip.disabled, true);
+});
+
+test('a supervisor failure is shown instead of the generic reconnecting banner', async () => {
+  const f = setup({
+    state: 'connecting',
+    supervisorError: 'dsh launcher not found on PATH',
+  });
+  await f.ui.render();
+  await flush();
+
+  const banner = f.ui.getElements().banner;
+  assert.match(banner.textContent, /未找到 DSH 启动器/);
+  assert.match(banner.textContent, /dsh\.cmd 在 PATH/);
+  assert.equal(banner.style.display, '', 'the banner is visible');
+});
+
+test('an unknown supervisor failure is shown verbatim, never hidden', async () => {
+  const f = setup({ state: 'connecting', supervisorError: 'weird internal: boom' });
+  await f.ui.render();
+  await flush();
+  assert.equal(f.ui.getElements().banner.textContent, 'weird internal: boom');
+});
+
+test('with no supervisor reason the banner keeps the generic reconnecting text', async () => {
+  const f = setup({ state: 'connecting' });
+  await f.ui.render();
+  await flush();
+  assert.equal(f.ui.getElements().banner.textContent, '连接已断开，正在重连…');
 });
 
 test('the click that opens a popup does not also close it (bubbling outside-click)', async () => {
