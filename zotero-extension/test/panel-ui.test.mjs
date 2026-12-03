@@ -1547,6 +1547,91 @@ test('a throwing event handler is isolated and later deltas still apply', async 
   assert.ok(assistant[0].textContent.includes('still alive'));
 });
 
+test('a model failure is reported instead of silently dropping the empty bubble', async () => {
+  // The bug: llm/retry was swallowed and stream `end` dropped the empty bubble,
+  // so a broken model looked like a dead panel with no explanation.
+  const f = setup()
+  await f.ui.render()
+  await flush()
+  const els = f.ui.getElements()
+
+  els.input.value = 'hi'
+  els.send.dispatch('command')
+  await flush()
+  assert.equal(callsWith(f, 'session.prompt').length, 1)
+
+  // The model call fails; the reason travels on llm/retry.
+  f.panelClient.emit({
+    rpcId: 'ev1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'llm/retry',
+        seq: 1,
+        time: 1,
+        data: {
+          failure: { message: 'DeepSeek Messages request failed (550)', code: 'SERVER', status: 550 },
+        },
+      },
+    },
+  })
+  await flush()
+
+  // The attempt ends with no text chunks at all.
+  f.panelClient.emit({
+    rpcId: 'ev2',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'end' } },
+  })
+  await flush()
+
+  assert.equal(els.status.textContent, '模型调用失败：DeepSeek Messages request failed (550)',
+    'the user finally sees why nothing answered')
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 0,
+    'the empty bubble is still dropped')
+  assert.equal(els.send.getAttribute('dsh-stop'), null, 'the button returns to 发送')
+})
+
+test('a run that produces text never shows a model error', async () => {
+  const f = setup()
+  await f.ui.render()
+  await flush()
+  const els = f.ui.getElements()
+
+  els.input.value = 'hi'
+  els.send.dispatch('command')
+  await flush()
+
+  f.panelClient.emit({
+    rpcId: 'e1',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'start' } },
+  })
+  await flush()
+  f.panelClient.emit({
+    rpcId: 'e2',
+    method: 'session/assistant-stream',
+    payload: {
+      sessionId: 's1',
+      frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'hello' } },
+    },
+  })
+  await flush()
+  f.panelClient.emit({
+    rpcId: 'e3',
+    method: 'session/assistant-stream',
+    payload: { sessionId: 's1', frame: { type: 'end' } },
+  })
+  await flush()
+
+  assert.equal(findByClass(els.messages, 'dsh-ui-bubble-assistant').length, 1,
+    'the answered bubble survives')
+  assert.equal(/模型/.test(els.status.textContent), false,
+    'no model-error status when text arrived')
+})
+
 test('stop button: during a run it calls session.cancel and reverts on a terminal state', async () => {
   const f = setup();
   await f.ui.render();

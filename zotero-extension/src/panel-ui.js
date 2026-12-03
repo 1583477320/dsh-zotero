@@ -401,6 +401,10 @@
       sessionHistoryFailed: '加载会话历史失败',
       promptFailed: '发送失败',
       cancelFailed: '停止失败',
+      // A turn that ended without any assistant text: say why instead of
+      // silently dropping the empty bubble.
+      modelFailed: function (reason) { return '模型调用失败：' + reason; },
+      modelEmpty: '模型未返回任何内容',
       selectionChip: '1 处引用',
       selectionAttached: '引用的阅读器内容',
       selectionTruncated: '（已截断）',
@@ -487,6 +491,10 @@
       sessionHistoryFailed: 'Failed to load session history',
       promptFailed: 'Failed to send',
       cancelFailed: 'Failed to stop',
+      // A turn that ended without any assistant text: say why instead of
+      // silently dropping the empty bubble.
+      modelFailed: function (reason) { return 'Model call failed: ' + reason; },
+      modelEmpty: 'The model returned no content',
       selectionChip: '1 quote',
       selectionAttached: 'Quoted reader content',
       selectionTruncated: '(truncated)',
@@ -2275,6 +2283,14 @@
     /** live assistant attempt: index into `messages` */
     var streamActive = false;
     var streamBubbleIndex = -1;
+    /**
+     * Last model-call failure, extracted from `llm/retry` / `llm/error` session
+     * events. The panel used to swallow these (logUnknown) and then drop the
+     * empty bubble on stream end, so a broken model looked like a dead button.
+     */
+    var modelFailure = '';
+    /** Whether the current run has produced any assistant text. */
+    var assistantTextThisRun = false;
 
     var bridgeState = 'idle';
     var statusText = '';
@@ -4264,6 +4280,10 @@
       renderQuoteCard();
       draftImages = [];
       renderDraftImages();
+      // New run: reset the model-failure bookkeeping so a stale note from a
+      // previous turn can never be shown for this one.
+      assistantTextThisRun = false;
+      modelFailure = '';
       running = true;
       updateComposerState();
 
@@ -4612,6 +4632,8 @@
       var index = appendMessage('assistant', '');
       streamBubbleIndex = index;
       streamActive = true;
+      // A fresh attempt: forget the previous run's text/failure bookkeeping.
+      assistantTextThisRun = false;
       running = true;
       updateComposerState();
     }
@@ -4621,6 +4643,11 @@
       if (!streamActive || streamBubbleIndex < 0
         || streamBubbleIndex >= messages.length) {
         beginStreamBubble();
+      }
+      if (delta !== '') {
+        // The model is answering: any earlier failure note is obsolete.
+        assistantTextThisRun = true;
+        modelFailure = '';
       }
       messages[streamBubbleIndex].text += delta;
       rerenderBubble(streamBubbleIndex);
@@ -4760,6 +4787,10 @@
 
     /** Terminal marker: stop the run and keep the accumulated text. */
     function finishRun() {
+      // Capture BEFORE clearing `running`: a run that ended without any
+      // assistant text is a model failure and must be reported. Without this
+      // the empty bubble was simply dropped and the panel looked dead.
+      var failedRun = running && !assistantTextThisRun;
       running = false;
       streamActive = false;
       streamBubbleIndex = -1;
@@ -4774,6 +4805,14 @@
       }
       if (removed) renderAllMessages();
       updateComposerState();
+      if (failedRun) {
+        if (modelFailure !== '') {
+          setStatus(formatFrom('modelFailed',
+            'Model call failed: ' + modelFailure, modelFailure));
+        } else {
+          setStatus(stringFrom('modelEmpty', 'The model returned no content'));
+        }
+      }
     }
 
     /**
@@ -4848,12 +4887,13 @@
       if (event.type === 'turn/start') return;
       if (event.type === 'llm/retry' || event.type === 'llm/error') {
         // The failure detail is the only place the real model error appears.
-        var failText;
-        try {
-          failText = JSON.stringify(event.data && (event.data.failure || event.data));
-        } catch (_e) {
-          failText = String(event.data);
-        }
+        // Keep it so finishRun() can tell the user why nothing answered,
+        // instead of silently dropping the empty bubble.
+        var failure = event.data && (event.data.failure || event.data);
+        var failMessage = failure && typeof failure.message === 'string'
+          ? failure.message
+          : '';
+        modelFailure = failMessage !== '' ? failMessage : event.type;
       }
       if (event.type === 'turn/end') {
         if (sessionId === currentSessionId) {
@@ -4893,6 +4933,11 @@
       }
 
       if (row.role === 'assistant') {
+        // The model answered: any recorded failure is obsolete. (`eventRow`
+        // never yields an assistant row with empty text, so reaching here means
+        // real content arrived.)
+        assistantTextThisRun = true;
+        modelFailure = '';
         if (streamActive && streamBubbleIndex >= 0
           && streamBubbleIndex < messages.length) {
           // Durable settlement of the transient attempt: adopt its text
