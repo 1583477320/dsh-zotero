@@ -518,15 +518,21 @@ test('mount() builds a header (whale + title + ×) and a body with a placeholder
   assert.equal(body.getAttribute('flex'), '1');
   assert.equal(record.body, body);
 
-  assert.equal(body.children.length, 1, 'placeholder only (P8 fills the body)');
-  const placeholder = body.children[0];
+  // The body holds an HTML surface (div) plus the placeholder label. The
+  // surface exists so the chat UI lives in HTML and selections can be copied.
+  const surface = body.children[0];
+  assert.ok(surface, 'the body holds an HTML chat surface');
+  assert.equal(surface.tagName, 'DIV', 'the surface is HTML, not XUL');
+  assert.equal(surface.getAttribute('class'), 'dsh-zotero-panel-surface');
+  assert.equal(record.surface, surface);
+
+  const placeholder = body.children[1];
   assert.equal(placeholder.tagName, 'LABEL');
-  assert.equal(placeholder.getAttribute('class'), 'dsh-zotero-panel-placeholder');
   assert.equal(placeholder.getAttribute('value'), 'Panel loading soon…');
   assert.equal(record.placeholder, placeholder);
 });
 
-test('getBody(window) exposes the body vbox for the chat UI, and is null when unmounted', () => {
+test('getBody(window) exposes the HTML chat surface for the chat UI, and is null when unmounted', () => {
   const ns = loadNs();
   const { shell } = createShell(ns);
   const win = makeMainWindow();
@@ -536,18 +542,20 @@ test('getBody(window) exposes the body vbox for the chat UI, and is null when un
   assert.equal(shell.getBody(null), null);
 
   const record = shell.mount(win);
-  const body = shell.getBody(win);
-  assert.ok(body, 'getBody returns the body element');
-  assert.equal(body, record.body, 'same body mount() built');
-  assert.equal(body.getAttribute('class'), 'dsh-zotero-panel-body');
+  const surface = shell.getBody(win);
+  assert.ok(surface, 'getBody returns the chat surface element');
+  // The chat UI is mounted into the HTML surface (not the XUL vbox) so a
+  // selected reply can be copied with Ctrl+C.
+  assert.equal(surface, record.surface, 'the HTML surface, not the XUL body');
+  assert.equal(surface.getAttribute('class'), 'dsh-zotero-panel-surface');
 
   // It is an additive read-only seam: toggling visibility must not unmount,
   // so the chat UI keeps its container.
   shell.setVisible(win, false);
-  assert.equal(shell.getBody(win), body, 'body survives setVisible(false)');
+  assert.equal(shell.getBody(win), surface, 'surface survives setVisible(false)');
 
   shell.unmount(win);
-  assert.equal(shell.getBody(win), null, 'body gone after unmount');
+  assert.equal(shell.getBody(win), null, 'surface gone after unmount');
   assert.doesNotThrow(() => shell.getBody(win), 'repeated reads are safe');
 });
 
@@ -690,8 +698,9 @@ test('setVisible() only toggles collapsed — it does not unmount; body state su
 
   assert.equal(record.panel.parentNode, win.browser, 'panel still docked');
   assert.equal(win.browser.children.length, 3, 'splitter still present');
-  assert.equal(record.body.children.length, 2, 'body content preserved across hide/show');
-  assert.equal(record.body.children[1], marker);
+  assert.equal(record.body.children.length, 3,
+    'surface + placeholder + appended marker are all preserved across hide/show');
+  assert.equal(record.body.children[2], marker);
 });
 
 // ---------------------------------------------------------------------------

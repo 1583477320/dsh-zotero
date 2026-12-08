@@ -180,6 +180,18 @@
     return document.createElement(tag);
   }
 
+  /**
+   * Create an HTML element, never XUL.
+   *
+   * Text inside a XUL container is not wired to the browser's copy pipeline:
+   * a drag shows a selection but Ctrl+C copies nothing. The chat body only
+   * needs to be a positioning/clipping box, so it is plain HTML — and its
+   * descendants inherit HTML selection + clipboard behaviour.
+   */
+  function makeHtmlElement(document, tag) {
+    return document.createElement(tag);
+  }
+
   /** Text of a XUL `<label>`: the `value` attribute, reflected as a property. */
   function setLabelText(element, text) {
     var value = String(text);
@@ -590,10 +602,16 @@
       appendSafe(header, spacer);
       appendSafe(header, closeButton);
 
-      // Body: empty placeholder for P8 to fill; `flex=1` fills the panel.
+      // Body: `flex=1` fills the panel. It stays a XUL vbox so the panel's XUL
+      // flex layout sizes it correctly, and holds ONE HTML <div> chat surface.
+      // XUL text is not connected to the copy pipeline (a selection shows but
+      // Ctrl+C copies nothing), so the actual chat UI must live in HTML.
       var body = makeElement(document, 'vbox');
       setAttributeSafe(body, 'class', 'dsh-zotero-panel-body');
       setAttributeSafe(body, 'flex', '1');
+      var surface = document.createElement('div');
+      setAttributeSafe(surface, 'class', 'dsh-zotero-panel-surface');
+      appendSafe(body, surface);
 
       var placeholder = makeElement(document, 'label');
       setAttributeSafe(placeholder, 'class', 'dsh-zotero-panel-placeholder');
@@ -611,6 +629,7 @@
         title: title,
         closeButton: closeButton,
         body: body,
+        surface: surface,
         placeholder: placeholder,
       };
     }
@@ -757,6 +776,7 @@
         title: built.title,
         closeButton: built.closeButton,
         body: built.body,
+        surface: built.surface,
         placeholder: built.placeholder,
         style: style,
         closeHandler: null,
@@ -842,8 +862,6 @@
 
     /**
      * Remove the panel, splitter, stylesheet and handlers from one window.
-     * Idempotent and exception-safe: unknown windows, repeated calls, and
-     * already-torn-down windows are all no-ops.
      *
      * @param {object} window - the same window object passed to mount().
      * @returns {void}
@@ -979,7 +997,10 @@
       // nobody can see; null lets bootstrap's mountPanelUiForWindow retry
       // after the shell has re-mounted onto the live document.
       if (!record || !record.body || !isRecordAttached(record)) return null;
-      return record.body;
+      // Return the HTML surface inside the XUL body, not the XUL vbox itself:
+      // the chat UI must live in HTML so selected text can be copied (XUL
+      // selection is not wired to the clipboard).
+      return record.surface || record.body;
     }
 
     /**
@@ -1074,8 +1095,6 @@
     '.dsh-zotero-panel-body {',
     // No padding: the chat UI paints its own dsh canvas edge-to-edge.
     '  padding: 0;',
-    // Text must be selectable inside Zotero's XUL chrome (default is none).
-    '  -moz-user-select: text; user-select: text; cursor: auto;',
     // The body is the positioning + clipping box for the chat UI. `.dsh-ui-root`
     // is absolutely positioned inside it, so the transcript's preferred size
     // never leaks into the XUL box (that leak widened the panel and pushed the
@@ -1085,6 +1104,14 @@
     '  overflow: hidden;',
     '  min-width: 0;',
     '  min-height: 0;',
+    '}',
+    // The HTML chat surface fills the XUL body box. It is HTML (not XUL) so a
+    // selected reply can be copied with Ctrl+C; XUL text selection is not
+    // wired to the clipboard.
+    '.dsh-zotero-panel-surface {',
+    '  position: absolute; top: 0; right: 0; bottom: 0; left: 0;',
+    '  display: block;',
+    '  -moz-user-select: text; user-select: text; cursor: auto;',
     '}',
     '.dsh-zotero-panel-placeholder {',
     '  color: #888888;',
