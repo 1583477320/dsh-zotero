@@ -1860,6 +1860,67 @@ test('a failed tool result marks the card as failed', async () => {
   assert.match(cards[0].textContent, /失败/);
 });
 
+test('after the turn settles only the last activity card remains', async () => {
+  // While running, every step shows its own card (progress). Once the answer
+  // is done the transcript should be readable, so the intermediate steps
+  // collapse and only one summary card survives.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'do a long thing';
+  els.send.dispatch('command');
+  await flush();
+
+  for (let step = 1; step <= 3; step++) {
+    f.panelClient.emit({
+      rpcId: 'c' + step,
+      method: 'session/event',
+      payload: {
+        type: 'session/event',
+        sessionId: 's1',
+        event: {
+          type: 'tool/call', seq: step * 2, time: step * 2,
+          data: { turn: 1, step, callId: 'k' + step, name: 'zotero_search_items', arguments: '{}' },
+        },
+      },
+    });
+    await flush();
+    f.panelClient.emit({
+      rpcId: 'r' + step,
+      method: 'session/event',
+      payload: {
+        type: 'session/event',
+        sessionId: 's1',
+        event: {
+          type: 'tool/result', seq: step * 2 + 1, time: step * 2 + 1,
+          data: { turn: 1, step, message: { role: 'tool', content: [], isError: false } },
+        },
+      },
+    });
+    await flush();
+  }
+
+  assert.equal(findByClass(els.messages, 'dsh-ui-toolcard').length, 3,
+    'all three steps are visible while the turn runs');
+
+  f.panelClient.emit({
+    rpcId: 'te',
+    method: 'session/event',
+    payload: {
+      type: 'session/event', sessionId: 's1',
+      event: { type: 'turn/end', seq: 99, time: 99, data: {} },
+    },
+  });
+  await flush();
+
+  assert.equal(findByClass(els.messages, 'dsh-ui-toolcard').length, 1,
+    'the finished turn keeps one summary card, not the whole trace');
+  assert.equal(findByClass(els.messages, 'dsh-ui-thinking').length, 0,
+    'the thinking hint is gone');
+});
+
 test('a new send clears the previous run\'s tool cards', async () => {
   const f = setup();
   await f.ui.render();

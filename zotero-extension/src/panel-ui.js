@@ -4014,17 +4014,22 @@
         messageNodes.push(createBubble(messages[i]));
         area.appendChild(messageNodes[i]);
       }
-      // Tool activity cards, in call order. They are rebuilt from `toolGroups`
-      // on every redraw (a streaming delta redraws only its own bubble, so this
-      // is not on the hot path).
-      for (var t = 0; t < toolGroups.length; t++) {
-        var card = createToolCard(toolGroups[t]);
+      // Tool activity cards. While the run is live every step gets a card, so
+      // a long turn visibly progresses. Once it settles the finished answer is
+      // what matters, so only ONE summary card survives (the last step) and the
+      // intermediate "thinking" rows collapse away.
+      var visibleCards = toolGroups;
+      if (!running && toolGroups.length > 1) {
+        visibleCards = [toolGroups[toolGroups.length - 1]];
+      }
+      for (var t = 0; t < visibleCards.length; t++) {
+        var card = createToolCard(visibleCards[t]);
         // Place each card ABOVE the answer it produced: `afterIndex` is the
         // message count when the step started, so the card belongs right
         // before that message. Reading order then matches the actual sequence
         // (question → tools → answer) instead of piling every card at the
         // bottom, after the answer the user is trying to read.
-        var before = messageNodes[toolGroups[t].afterIndex];
+        var before = messageNodes[visibleCards[t].afterIndex];
         if (before !== undefined) area.insertBefore(card, before);
         else area.appendChild(card);
       }
