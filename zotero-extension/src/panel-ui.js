@@ -495,6 +495,9 @@
       toolTitleAsk: '询问用户',
       toolTitleWebSearch: '联网搜索',
       toolTitleWebFetch: '抓取网页',
+      copyMessage: '复制',
+      copied: '已复制',
+      copyFailed: '复制失败',
       defaultReasoning: '默认',
       loadingPermissions: '正在加载权限…',
       permissionUnavailable: '权限目录不可用',
@@ -624,6 +627,9 @@
       toolTitleAsk: 'Ask user',
       toolTitleWebSearch: 'Web search',
       toolTitleWebFetch: 'Fetch page',
+      copyMessage: 'Copy',
+      copied: 'Copied',
+      copyFailed: 'Copy failed',
       defaultReasoning: 'Default',
       loadingPermissions: 'Loading permissions…',
       permissionUnavailable: 'Permission directory unavailable',
@@ -1556,8 +1562,25 @@
     '  border: 1px solid var(--blue-line); border-radius: 9px;',
     '  box-shadow: var(--shadow-soft);',
     '}',
-    // -- tool activity cards -------------------------------------------------
-    // dsh-browser shows each tool call as its own card so a long turn never
+    // A small 复制 control under each assistant answer.
+    '.dsh-ui-bubble-tools {',
+    '  display: flex; gap: 6px; margin-top: 6px;',
+    '}',
+    '.dsh-ui-copy-button {',
+    '  -moz-appearance: none; appearance: none; font-family: inherit;',
+    '  font-size: 11px; color: var(--muted); cursor: pointer;',
+    '  background-color: transparent; border: 1px solid transparent;',
+    '  border-radius: 6px; padding: 2px 8px;',
+    '}',
+    '.dsh-ui-copy-button:hover:not(:disabled) {',
+    '  background-color: var(--canvas-deep); border-color: var(--line);',
+    '  color: var(--ink);',
+    '}',
+    '.dsh-ui-copy-button[dsh-copied="true"] {',
+    '  color: var(--blue); border-color: var(--blue-line);',
+    '  background-color: var(--blue-wash);',
+    '}',
+    // -- tool activity cards -------------------------------------------------    // dsh-browser shows each tool call as its own card so a long turn never
     // looks frozen. Ours: wrench chip + human title, the call chain underneath,
     // and a 完成/运行中 badge on the right.
     '.dsh-ui-toolcard {',
@@ -2522,6 +2545,8 @@
     var bridgeState = 'idle';
     var statusText = '';
     var statusTimer = null;
+    /** Timer that reverts a bubble's 复制 button from 「已复制」. */
+    var copyResetTimer = null;
     /** Set of shape keys already logged, so an unknown event is logged once. */
     var unknownShapes = new Set();
     var onceKeys = new Set();
@@ -4065,7 +4090,96 @@
       var bubble = htmlNode('div',
         'dsh-ui-bubble dsh-ui-bubble-' + (message.role === 'user' ? 'user' : 'assistant'));
       populateBubble(bubble, message);
+      // Assistant answers get a 复制 affordance; a user bubble is already in
+      // their own hands, and copying a rendered quote card would be noise.
+      if (message.role !== 'user' && typeof message.text === 'string' && message.text !== '') {
+        var tools = htmlNode('div', 'dsh-ui-bubble-tools');
+        tools.appendChild(createCopyButton(message));
+        bubble.appendChild(tools);
+      }
       return bubble;
+    }
+
+    /**
+     * Copy plain text to the system clipboard. Prefers the async
+     * `navigator.clipboard` (HTTPS/secure contexts), falls back to the XPCOM
+     * `nsIClipboard` transferable, which always works inside Zotero chrome.
+     *
+     * @param {string} text - text to copy.
+     * @returns {Promise<boolean>} true when a clipboard write was performed.
+     */
+    async function copyTextToClipboard(text) {
+      var value = typeof text === 'string' ? text : '';
+      if (value === '') return false;
+      var nav = win && win.navigator ? win.navigator : null;
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        try {
+          await nav.clipboard.writeText(value);
+          return true;
+        } catch (_error) {
+          // fall through to the XPCOM path
+        }
+      }
+      var api = xpcom();
+      if (api === null) return false;
+      try {
+        var Cc = api.Cc;
+        var Ci = api.Ci;
+        var transferable = Cc['@mozilla.org/widget/transferable;1']
+          .createInstance(Ci.nsITransferable);
+        if (typeof transferable.init === 'function') transferable.init(null);
+        var str = Cc['@mozilla.org/supports-string;1']
+          .createInstance(Ci.nsISupportsString);
+        str.data = value;
+        transferable.addDataFlavor('text/unicode');
+        transferable.setTransferData('text/unicode', str, value.length * 2);
+        var clipboard = Cc['@mozilla.org/widget/clipboard;1']
+          .getService(Ci.nsIClipboard);
+        clipboard.setData(transferable, null, Ci.nsIClipboard.kGlobalClipboard);
+        return true;
+      } catch (_error) {
+        return false;
+      }
+    }
+
+    /**
+     * Build the small 复制 button shown under an assistant bubble. Clicking it
+     * copies the message's raw text (markdown source, not the rendered DOM) so
+     * pasting elsewhere keeps code fences and tables intact.
+     *
+     * @param {object} message - the assistant message row.
+     * @returns {object} the button element.
+     */
+    function createCopyButton(message) {
+      var button = htmlNode('button', 'dsh-ui-copy-button');
+      button.setAttribute('type', 'button');
+      button.setAttribute('title', stringFrom('copyMessage', '复制'));
+      button.setAttribute('aria-label', stringFrom('copyMessage', '复制'));
+      var label = htmlNode('span', 'dsh-ui-copy-button-label');
+      label.textContent = stringFrom('copyMessage', '复制');
+      button.appendChild(label);
+      listen(button, 'click', function (event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        void copyTextToClipboard(message.text).then(function (ok) {
+          if (disposed) return;
+          if (ok) {
+            label.textContent = stringFrom('copied', '已复制');
+            button.setAttribute('dsh-copied', 'true');
+            if (copyResetTimer !== null && typeof clearTimeoutImpl === 'function') {
+              try { clearTimeoutImpl(copyResetTimer); } catch (_error) {}
+            }
+            copyResetTimer = setTimeoutImpl(function () {
+              copyResetTimer = null;
+              if (disposed) return;
+              label.textContent = stringFrom('copyMessage', '复制');
+              button.removeAttribute('dsh-copied');
+            }, 1500);
+          } else {
+            setStatus(stringFrom('copyFailed', '复制失败'));
+          }
+        });
+      });
+      return button;
     }
 
     /** Re-render a single bubble in place (used for streaming deltas). */

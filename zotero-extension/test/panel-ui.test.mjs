@@ -627,6 +627,7 @@ function makeContextCollector(mode = 'value') {
  * 'hang' (never settles → the panel's decode-timeout timer must rescue it).
  */
 function makeFakeWindow(mode = 'ok') {
+  makeFakeWindow.copied = [];
   class FakeImage {
     constructor() {
       this._src = '';
@@ -693,7 +694,7 @@ function makeFakeWindow(mode = 'ok') {
       });
     }
   }
-  return { Image: FakeImage, FileReader: FakeFileReader };
+  return { Image: FakeImage, FileReader: FakeFileReader, navigator: { clipboard: { writeText: async (t) => { makeFakeWindow.copied.push(t) } } } };
 }
 
 /**
@@ -1683,6 +1684,55 @@ test('a rejected prompt reports WHY, not a bare 发送失败', async () => {
   assert.match(els.status.textContent, /naive-n0\.5-flash/, 'the offending model is named');
   assert.equal(els.send.getAttribute('dsh-stop'), null,
     'the composer returns to 发送 so the user can retry');
+});
+
+test('an assistant answer has a 复制 button that copies its text', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  // Simulate an answered turn.
+  els.input.value = 'hi';
+  els.send.dispatch('command');
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'a1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event', sessionId: 's1',
+      event: {
+        type: 'assistant/message', seq: 1, time: 1,
+        data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'answer body' }] } },
+      },
+    },
+  });
+  await flush();
+
+  const copies = findByClass(els.messages, 'dsh-ui-copy-button');
+  assert.equal(copies.length, 1, 'one copy button per assistant answer');
+
+  makeFakeWindow.copied.length = 0;
+  copies[0].dispatch('click');
+  await flush();
+
+  assert.deepEqual(makeFakeWindow.copied, ['answer body'],
+    'the copy button writes the assistant text to the clipboard');
+  assert.match(copies[0].textContent, /已复制/);
+});
+
+test('a user bubble has no copy button', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'my question';
+  els.send.dispatch('command');
+  await flush();
+
+  const copies = findByClass(els.messages, 'dsh-ui-copy-button');
+  assert.equal(copies.length, 0, 'only assistant answers are copyable');
 });
 
 test('pasting an image stages it as a draft attachment', async () => {
