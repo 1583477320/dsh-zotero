@@ -1657,6 +1657,34 @@ test('sending never rewrites the session model', async () => {
     'the chosen model stays advertised');
 });
 
+test('a rejected prompt reports WHY, not a bare 发送失败', async () => {
+  // The Host answers a text-only model with
+  // session/attachment-invalid: Model "x" does not support image input.
+  // Swallowing that into 「发送失败」 left the user with no idea what to fix.
+  const f = setup({
+    script: controlsScript({
+      'session.prompt': () => {
+        throw rpcFailure('session/attachment-invalid',
+          'Model "naive-n0.5-flash" does not support image input.');
+      },
+    }),
+  });
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'translate this';
+  els.send.dispatch('command');
+  await flush();
+
+  assert.match(els.status.textContent, /发送失败/);
+  assert.match(els.status.textContent, /does not support image input/,
+    'the actionable host reason is shown');
+  assert.match(els.status.textContent, /naive-n0\.5-flash/, 'the offending model is named');
+  assert.equal(els.send.getAttribute('dsh-stop'), null,
+    'the composer returns to 发送 so the user can retry');
+});
+
 test('pasting an image stages it as a draft attachment', async () => {
   // The composer had no paste handler at all, so Ctrl+V with a screenshot did
   // nothing — the only way in was the + picker.

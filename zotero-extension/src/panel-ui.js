@@ -436,6 +436,7 @@
       sessionCreateFailed: '创建会话失败',
       sessionHistoryFailed: '加载会话历史失败',
       promptFailed: '发送失败',
+      promptFailedWithReason: function (reason) { return '发送失败：' + reason; },
       cancelFailed: '停止失败',
       // A turn that ended without any assistant text: say why instead of
       // silently dropping the empty bubble.
@@ -564,6 +565,7 @@
       sessionCreateFailed: 'Failed to create a session',
       sessionHistoryFailed: 'Failed to load session history',
       promptFailed: 'Failed to send',
+      promptFailedWithReason: function (reason) { return 'Failed to send: ' + reason; },
       cancelFailed: 'Failed to stop',
       // A turn that ended without any assistant text: say why instead of
       // silently dropping the empty bubble.
@@ -4731,8 +4733,13 @@
         delete freshSessions[sessionId];
       } catch (error) {
         if (disposed) return;
-        panelLog('dsh-zotero panel: session.prompt failed: ' + messageOf(error));
-        setStatus(stringFrom('promptFailed', 'Failed to send'));
+        var detail = rpcErrorText(error);
+        panelLog('dsh-zotero panel: session.prompt failed: ' + detail);
+        // The Host says exactly why (e.g. "Model "x" does not support image
+        // input"). Reporting a bare 「发送失败」 hid an actionable cause.
+        setStatus(detail !== ''
+          ? formatFrom('promptFailedWithReason', '发送失败：' + detail, detail)
+          : stringFrom('promptFailed', 'Failed to send'));
         running = false;
         updateComposerState();
       }
