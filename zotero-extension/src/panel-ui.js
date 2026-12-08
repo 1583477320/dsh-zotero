@@ -3283,8 +3283,86 @@
       }
     }
 
-    // -- status line ---------------------------------------------------------
+    /**
+     * Read one clipboard/drag file into the `{bytes, mediaType, name}` shape
+     * `acceptDraftImage` expects. Clipboard blobs carry no meaningful `name`,
+     * so a pasted screenshot is named by its type.
+     *
+     * @param {object} file - a `File`/`Blob` from a DataTransfer.
+     * @returns {Promise<object>} the picked record.
+     */
+    function readClipboardFile(file) {
+      var mediaType = typeof file.type === 'string' ? file.type : '';
+      var name = typeof file.name === 'string' && file.name !== ''
+        ? file.name
+        : (mediaType !== '' ? 'pasted.' + (mediaType.split('/')[1] || 'bin') : 'pasted');
+      return new Promise(function (resolve, reject) {
+        var reader = new win.FileReader();
+        reader.onload = function () {
+          var buffer = reader.result;
+          resolve({
+            bytes: new Uint8Array(buffer),
+            mediaType: mediaType,
+            name: name,
+          });
+        };
+        reader.onerror = function () { reject(reader.error || new Error('clipboard read failed')); };
+        reader.readAsArrayBuffer(file);
+      });
+    }
 
+    /**
+     * Paste handler for the composer: images and files on the clipboard are
+     * staged as draft attachments exactly like the picker's. Plain text is
+     * left to the browser so normal editing keeps working.
+     *
+     * @param {object} event - the `paste` DOM event.
+     * @returns {void}
+     */
+    function handlePaste(event) {
+      if (disposed || !event) return;
+      var data = event.clipboardData;
+      if (!data || typeof data.files !== 'object') return;
+      var files = [];
+      for (var i = 0; i < data.files.length; i++) files.push(data.files[i]);
+      if (files.length === 0) return;
+      // We consume the paste only when it carried files; otherwise the text
+      // insertion must proceed untouched.
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      void stageClipboardFiles(files);
+    }
+
+    /**
+     * Stage pasted/dropped files as draft attachments, reporting one status.
+     *
+     * @param {Array<object>} files - `File`/`Blob` records.
+     * @returns {Promise<void>}
+     */
+    async function stageClipboardFiles(files) {
+      if (disposed || picking) return;
+      picking = true;
+      try {
+        var firstError = null;
+        var added = 0;
+        for (var i = 0; i < files.length; i++) {
+          var picked = await readClipboardFile(files[i]);
+          if (disposed) return;
+          var outcome = await acceptDraftImage(picked);
+          if (outcome === null) added += 1;
+          else if (firstError === null) firstError = outcome;
+        }
+        if (disposed) return;
+        renderDraftImages();
+        if (firstError !== null) setStatus(firstError);
+        else if (added > 0) setStatus(imageErrorText('imagesAdded'));
+      } catch (error) {
+        setStatus(imageErrorText('fileUploadFailed'));
+      } finally {
+        picking = false;
+      }
+    }
+
+    // -- status line ---------------------------------------------------------
     /**
      * Show a status message. Statuses are transient: the line clears itself
      * after {@link STATUS_TTL_MS}, and a newer status replaces the timer.
@@ -6871,6 +6949,24 @@
         void send().catch(function (error) {
           panelLog('dsh-zotero panel: send failed: ' + messageOf(error));
         });
+      });
+
+      // Ctrl+V with an image or file on the clipboard stages it as a draft
+      // attachment (plain text pastes are left to the browser).
+      listen(inputEl, 'paste', handlePaste);
+      // Dropping files onto the composer does the same thing.
+      listen(inputEl, 'dragover', function (event) {
+        if (event && event.dataTransfer && typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+      });
+      listen(inputEl, 'drop', function (event) {
+        var data = event && event.dataTransfer;
+        if (!data || typeof data.files !== 'object' || data.files.length === 0) return;
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        var files = [];
+        for (var i = 0; i < data.files.length; i++) files.push(data.files[i]);
+        void stageClipboardFiles(files);
       });
 
       // Re-apply model state to the fresh chrome.

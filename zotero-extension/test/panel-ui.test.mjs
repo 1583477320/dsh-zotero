@@ -665,7 +665,44 @@ function makeFakeWindow(mode = 'ok') {
       return this._src;
     }
   }
-  return { Image: FakeImage };
+  /**
+   * Minimal FileReader for the paste/drop path: reads a fake File's `bytes`
+   * into an ArrayBuffer and settles asynchronously, like the real one.
+   */
+  class FakeFileReader {
+    constructor() {
+      this.result = null;
+      this.error = null;
+      this.onload = null;
+      this.onerror = null;
+    }
+
+    readAsArrayBuffer(file) {
+      queueMicrotask(() => {
+        if (!file || !file.bytes) {
+          this.error = new Error('no bytes');
+          if (this.onerror) this.onerror(this.error);
+          return;
+        }
+        const view = file.bytes;
+        const buffer = new ArrayBuffer(view.length);
+        const out = new Uint8Array(buffer);
+        for (let i = 0; i < view.length; i++) out[i] = view[i];
+        this.result = buffer;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  return { Image: FakeImage, FileReader: FakeFileReader };
+}
+
+/**
+ * A `File`-shaped record for DataTransfer stubs.
+ * @param {object} spec - `{name, type, bytes}`.
+ * @returns {object} the fake file.
+ */
+function makeClipboardFile({ name = '', type = 'image/png', bytes = new Uint8Array([0x89, 0x50]) } = {}) {
+  return { name, type, bytes, size: bytes.length };
 }
 
 /**
@@ -1618,6 +1655,69 @@ test('sending never rewrites the session model', async () => {
   assert.equal(callsWith(f, 'session.prompt').length, 1, 'the prompt still goes out');
   assert.equal(controlLabel(els.modelChip), 'DeepSeek Chat',
     'the chosen model stays advertised');
+});
+
+test('pasting an image stages it as a draft attachment', async () => {
+  // The composer had no paste handler at all, so Ctrl+V with a screenshot did
+  // nothing — the only way in was the + picker.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  let prevented = 0;
+  els.input.dispatch('paste', {
+    clipboardData: {
+      files: [makeClipboardFile({ type: 'image/png' })],
+    },
+    preventDefault() { prevented += 1; },
+  });
+  await flush();
+
+  assert.equal(prevented, 1, 'the paste is consumed when it carried a file');
+  assert.equal(findByClass(els.imageBar, 'dsh-ui-image-chip').length, 1,
+    'the pasted image becomes a draft chip');
+});
+
+test('pasting plain text is left to the browser', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  let prevented = 0;
+  els.input.dispatch('paste', {
+    clipboardData: { files: [] },
+    preventDefault() { prevented += 1; },
+  });
+  await flush();
+
+  assert.equal(prevented, 0, 'a text paste must not be swallowed');
+  assert.equal(findByClass(els.imageBar, 'dsh-ui-image-chip').length, 0);
+});
+
+test('a pasted screenshot is sent as an image content part', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.dispatch('paste', {
+    clipboardData: { files: [makeClipboardFile({ type: 'image/png' })] },
+    preventDefault() {},
+  });
+  await flush();
+
+  els.input.value = 'what is this';
+  els.send.dispatch('command');
+  await flush();
+
+  const prompts = callsWith(f, 'session.prompt');
+  assert.equal(prompts.length, 1);
+  const content = prompts[0].payload.content;
+  const imagePart = content.find((part) => part.type === 'image');
+  assert.ok(imagePart, 'the prompt carries an image part');
+  assert.equal(imagePart.mediaType, 'image/png');
 });
 
 test('a tool-calling turn shows a live card per step and a moving hint', async () => {
