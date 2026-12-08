@@ -1584,6 +1584,226 @@ test('sending never rewrites the session model', async () => {
     'the chosen model stays advertised');
 });
 
+test('a tool-calling turn shows a live card per step and a moving hint', async () => {
+  // Long turns used to look frozen: tool/call and tool/result were swallowed
+  // by SILENT_EVENT_TYPES and nothing on screen changed for minutes.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'find something';
+  els.send.dispatch('command');
+  await flush();
+
+  f.panelClient.emit({
+    rpcId: 'tc1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call',
+        seq: 2,
+        time: 2,
+        data: { turn: 1, step: 1, callId: 'c1', name: 'zotero_search_items', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+
+  let cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  assert.equal(cards.length, 1, 'one card for the first tool call');
+  assert.equal(cards[0].getAttribute('dsh-running'), 'true');
+  assert.match(cards[0].textContent, /搜索条目/);
+  assert.match(cards[0].textContent, /运行中/);
+  assert.match(cards[0].textContent, /zotero_search_items/);
+  assert.equal(findByClass(els.messages, 'dsh-ui-thinking').length, 1,
+    'a live hint keeps the panel visibly moving');
+
+  // The result settles that card.
+  f.panelClient.emit({
+    rpcId: 'tr1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/result',
+        seq: 3,
+        time: 3,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'tool', toolCallId: 'c1', content: [], isError: false },
+        },
+      },
+    },
+  });
+  await flush();
+
+  cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].getAttribute('dsh-running'), 'false');
+  assert.match(cards[0].textContent, /完成/);
+
+  // A second step appends a second card instead of mutating the first.
+  f.panelClient.emit({
+    rpcId: 'tc2',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call',
+        seq: 4,
+        time: 4,
+        data: { turn: 1, step: 2, callId: 'c2', name: 'zotero_get_item', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+  cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  assert.equal(cards.length, 2, 'each step gets its own card');
+  assert.match(cards[1].textContent, /读取条目/);
+
+  // turn/end clears the live hint and the composer returns.
+  f.panelClient.emit({
+    rpcId: 'te',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'turn/end', seq: 5, time: 5, data: {} },
+    },
+  });
+  await flush();
+  assert.equal(findByClass(els.messages, 'dsh-ui-thinking').length, 0,
+    'no live hint after the turn ends');
+  assert.equal(els.send.getAttribute('dsh-stop'), null);
+});
+
+test('an unknown tool name is still shown (never invisible)', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'go';
+  els.send.dispatch('command');
+  await flush();
+
+  f.panelClient.emit({
+    rpcId: 'tu',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call',
+        seq: 1,
+        time: 1,
+        data: { turn: 1, step: 1, callId: 'cx', name: 'some_future_tool', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+
+  const cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].textContent, /some_future_tool/);
+});
+
+test('a failed tool result marks the card as failed', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'go';
+  els.send.dispatch('command');
+  await flush();
+
+  f.panelClient.emit({
+    rpcId: 'tf1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call',
+        seq: 1,
+        time: 1,
+        data: { turn: 1, step: 1, callId: 'c9', name: 'zotero_add_tag', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'tf2',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/result',
+        seq: 2,
+        time: 2,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'tool', toolCallId: 'c9', content: [], isError: true },
+        },
+      },
+    },
+  });
+  await flush();
+
+  const cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  assert.equal(cards[0].getAttribute('dsh-error'), 'true');
+  assert.match(cards[0].textContent, /失败/);
+});
+
+test('a new send clears the previous run\'s tool cards', async () => {
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'first';
+  els.send.dispatch('command');
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'g1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call', seq: 1, time: 1,
+        data: { turn: 1, step: 1, callId: 'a', name: 'zotero_search_items', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+  f.panelClient.emit({
+    rpcId: 'g2',
+    method: 'session/event',
+    payload: {
+      type: 'session/event', sessionId: 's1',
+      event: { type: 'turn/end', seq: 2, time: 2, data: {} },
+    },
+  });
+  await flush();
+  assert.equal(findByClass(els.messages, 'dsh-ui-toolcard').length, 1);
+
+  els.input.value = 'second';
+  els.send.dispatch('command');
+  await flush();
+  assert.equal(findByClass(els.messages, 'dsh-ui-toolcard').length, 0,
+    'the new run starts with a clean activity list');
+});
+
 test('a baseline running:false state before the turn starts does not fail the run', async () => {
   // Opening session/follow emits the subscription baseline (running:false)
   // AFTER the local running=true. Finishing on it flashed a phantom

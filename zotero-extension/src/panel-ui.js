@@ -195,6 +195,36 @@
     webp: 'image/webp', gif: 'image/gif',
   };
 
+  /**
+   * Display titles for tool activity cards. `key` is the STRINGS key, so both
+   * locales name the same tool. Anything absent falls back to the raw name.
+   */
+  var TOOL_TITLES = {
+    zotero_list_libraries: { key: 'toolTitleListLibraries', fallback: '列出文库' },
+    zotero_list_collections: { key: 'toolTitleListCollections', fallback: '列出分类' },
+    zotero_search_items: { key: 'toolTitleSearchItems', fallback: '搜索条目' },
+    zotero_get_item: { key: 'toolTitleGetItem', fallback: '读取条目' },
+    zotero_get_selected: { key: 'toolTitleGetSelected', fallback: '读取选中条目' },
+    zotero_get_reader_text: { key: 'toolTitleReaderText', fallback: '读取阅读器内容' },
+    zotero_list_notes: { key: 'toolTitleListNotes', fallback: '列出笔记' },
+    zotero_create_item: { key: 'toolTitleCreateItem', fallback: '新建条目' },
+    zotero_update_item: { key: 'toolTitleUpdateItem', fallback: '修改条目' },
+    zotero_add_tag: { key: 'toolTitleAddTag', fallback: '添加标签' },
+    zotero_create_note: { key: 'toolTitleCreateNote', fallback: '新建笔记' },
+    zotero_append_note: { key: 'toolTitleAppendNote', fallback: '追加笔记' },
+    pwsh: { key: 'toolTitleShell', fallback: '执行命令' },
+    read: { key: 'toolTitleReadFile', fallback: '读取文件' },
+    write: { key: 'toolTitleWriteFile', fallback: '写入文件' },
+    edit: { key: 'toolTitleEditFile', fallback: '编辑文件' },
+    search: { key: 'toolTitleSearch', fallback: '搜索' },
+    skill: { key: 'toolTitleSkill', fallback: '调用技能' },
+    subagent: { key: 'toolTitleSubagent', fallback: '分派子任务' },
+    todo_write: { key: 'toolTitleTodo', fallback: '更新任务清单' },
+    ask_user_question: { key: 'toolTitleAsk', fallback: '询问用户' },
+    web_search: { key: 'toolTitleWebSearch', fallback: '联网搜索' },
+    web_fetch: { key: 'toolTitleWebFetch', fallback: '抓取网页' },
+  };
+
   /** English fallbacks for the attachment STRINGS keys (never shown when localized). */
   var IMAGE_ERROR_FALLBACKS = {
     imageUnsupported: 'Unsupported image type (PNG/JPEG/WebP/GIF only)',
@@ -436,6 +466,34 @@
       // every model row (dsh-browser puts them behind the model row's chevron;
       // we surface one section for the active route).
       modelReasoning: '推理强度',
+      // Tool activity cards.
+      toolDone: '完成',
+      toolRunning: '运行中',
+      toolFailed: '失败',
+      thinking: '正在整理结果',
+      toolTitleListLibraries: '列出文库',
+      toolTitleListCollections: '列出分类',
+      toolTitleSearchItems: '搜索条目',
+      toolTitleGetItem: '读取条目',
+      toolTitleGetSelected: '读取选中条目',
+      toolTitleReaderText: '读取阅读器内容',
+      toolTitleListNotes: '列出笔记',
+      toolTitleCreateItem: '新建条目',
+      toolTitleUpdateItem: '修改条目',
+      toolTitleAddTag: '添加标签',
+      toolTitleCreateNote: '新建笔记',
+      toolTitleAppendNote: '追加笔记',
+      toolTitleShell: '执行命令',
+      toolTitleReadFile: '读取文件',
+      toolTitleWriteFile: '写入文件',
+      toolTitleEditFile: '编辑文件',
+      toolTitleSearch: '搜索',
+      toolTitleSkill: '调用技能',
+      toolTitleSubagent: '分派子任务',
+      toolTitleTodo: '更新任务清单',
+      toolTitleAsk: '询问用户',
+      toolTitleWebSearch: '联网搜索',
+      toolTitleWebFetch: '抓取网页',
       defaultReasoning: '默认',
       loadingPermissions: '正在加载权限…',
       permissionUnavailable: '权限目录不可用',
@@ -536,6 +594,34 @@
       // every model row (dsh-browser puts them behind the model row's chevron;
       // we surface one section for the active route).
       modelReasoning: 'Reasoning',
+      // Tool activity cards.
+      toolDone: 'Done',
+      toolRunning: 'Running',
+      toolFailed: 'Failed',
+      thinking: 'Putting the answer together',
+      toolTitleListLibraries: 'List libraries',
+      toolTitleListCollections: 'List collections',
+      toolTitleSearchItems: 'Search items',
+      toolTitleGetItem: 'Read item',
+      toolTitleGetSelected: 'Read selected item',
+      toolTitleReaderText: 'Read reader text',
+      toolTitleListNotes: 'List notes',
+      toolTitleCreateItem: 'Create item',
+      toolTitleUpdateItem: 'Update item',
+      toolTitleAddTag: 'Add tag',
+      toolTitleCreateNote: 'Create note',
+      toolTitleAppendNote: 'Append note',
+      toolTitleShell: 'Run command',
+      toolTitleReadFile: 'Read file',
+      toolTitleWriteFile: 'Write file',
+      toolTitleEditFile: 'Edit file',
+      toolTitleSearch: 'Search',
+      toolTitleSkill: 'Use skill',
+      toolTitleSubagent: 'Delegate',
+      toolTitleTodo: 'Update todos',
+      toolTitleAsk: 'Ask user',
+      toolTitleWebSearch: 'Web search',
+      toolTitleWebFetch: 'Fetch page',
       defaultReasoning: 'Default',
       loadingPermissions: 'Loading permissions…',
       permissionUnavailable: 'Permission directory unavailable',
@@ -1468,6 +1554,74 @@
     '  border: 1px solid var(--blue-line); border-radius: 9px;',
     '  box-shadow: var(--shadow-soft);',
     '}',
+    // -- tool activity cards -------------------------------------------------
+    // dsh-browser shows each tool call as its own card so a long turn never
+    // looks frozen. Ours: wrench chip + human title, the call chain underneath,
+    // and a 完成/运行中 badge on the right.
+    '.dsh-ui-toolcard {',
+    '  align-self: flex-start;',
+    '  margin: 0 0 8px 37px;   /* aligned with assistant bubbles */',
+    '  display: flex; align-items: center; gap: 9px;',
+    '  max-width: 92%; box-sizing: border-box;',
+    '  padding: 7px 11px;',
+    '  background-color: var(--surface);',
+    '  border: 1px solid var(--line); border-radius: 11px;',
+    '  box-shadow: var(--shadow-soft);',
+    '  font-size: 12px;',
+    '}',
+    '.dsh-ui-toolcard-icon {',
+    '  flex: 0 0 auto; width: 24px; height: 24px;',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  border-radius: 7px; font-size: 12px; line-height: 1;',
+    '  background-color: var(--blue-wash); border: 1px solid var(--blue-line);',
+    '}',
+    '.dsh-ui-toolcard-body { flex: 1 1 auto; min-width: 0; }',
+    '.dsh-ui-toolcard-title {',
+    '  font-weight: 600; color: var(--ink);',
+    '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
+    '}',
+    '.dsh-ui-toolcard-chain {',
+    '  margin-top: 2px; color: var(--muted);',
+    '  font-family: Consolas, Menlo, monospace; font-size: 11px;',
+    '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
+    '}',
+    '.dsh-ui-toolcard-badge {',
+    '  flex: 0 0 auto; font-size: 11px; color: var(--muted);',
+    '  padding: 1px 6px; border-radius: 999px;',
+    '  border: 1px solid var(--line); background-color: var(--canvas-deep);',
+    '}',
+    '.dsh-ui-toolcard[dsh-error="true"] .dsh-ui-toolcard-badge {',
+    '  color: var(--danger, #b42318); border-color: currentColor;',
+    '}',
+    // A running card (and the 正在整理结果 hint) pulse so the panel is
+    // visibly alive during long turns.
+    '.dsh-ui-toolcard[dsh-running="true"] .dsh-ui-toolcard-badge {',
+    '  color: var(--blue); border-color: var(--blue);',
+    '  animation: dsh-ui-pulse 1.4s ease-in-out infinite;',
+    '}',
+    '.dsh-ui-thinking {',
+    '  align-self: flex-start; margin: 0 0 10px 37px;',
+    '  display: flex; align-items: center; gap: 7px;',
+    '  color: var(--muted); font-size: 12px;',
+    '}',
+    '.dsh-ui-thinking-dots {',
+    '  display: inline-flex; gap: 3px;',
+    '}',
+    '.dsh-ui-thinking-dots i {',
+    '  width: 5px; height: 5px; border-radius: 50%;',
+    '  background-color: var(--blue);',
+    '  animation: dsh-ui-bounce 1.1s ease-in-out infinite;',
+    '}',
+    '.dsh-ui-thinking-dots i:nth-child(2) { animation-delay: 0.15s; }',
+    '.dsh-ui-thinking-dots i:nth-child(3) { animation-delay: 0.3s; }',
+    '@keyframes dsh-ui-pulse {',
+    '  0%, 100% { opacity: 1; }',
+    '  50% { opacity: 0.45; }',
+    '}',
+    '@keyframes dsh-ui-bounce {',
+    '  0%, 80%, 100% { transform: translateY(0); opacity: 0.5; }',
+    '  40% { transform: translateY(-3px); opacity: 1; }',
+    '}',
     // -- assistant markdown --------------------------------------------------
     '.dsh-ui-bubble-assistant .md-p { margin: 0 0 6px 0; }',
     '.dsh-ui-bubble-assistant .md-p:last-child { margin-bottom: 0; }',
@@ -2360,6 +2514,12 @@
     var turnStartedForThisRun = false;
     /** Whether the user pressed 停止 for the current run (allows early finish). */
     var stopRequested = false;
+    /**
+     * Tool activity of the current run, rendered as cards between bubbles so a
+     * long turn visibly progresses (dsh-browser behaviour). One entry per
+     * assistant step: `{names, running, failed, node, index}`.
+     */
+    var toolGroups = [];
 
     var bridgeState = 'idle';
     var statusText = '';
@@ -3658,6 +3818,125 @@
 
     // -- messages ------------------------------------------------------------
 
+    /**
+     * Human title for one tool name. Unknown tools fall back to their raw
+     * name so a new tool is never invisible.
+     * @param {string} name - tool name as the model called it.
+     * @returns {string} display title.
+     */
+    function toolTitle(name) {
+      var known = TOOL_TITLES[name];
+      if (known !== undefined) return stringFrom(known.key, known.fallback);
+      return name;
+    }
+
+    /**
+     * The call chain shown under a tool card: `a → b → c`, collapsed to the
+     * last few entries so a 20-step turn stays one readable line.
+     * @param {Array<string>} names - tool names in call order.
+     * @returns {string} chain text.
+     */
+    function toolChainText(names) {
+      var shown = names.length > 4 ? ['…'].concat(names.slice(names.length - 4)) : names.slice();
+      return shown.join(' → ');
+    }
+
+    /**
+     * One tool-activity card: wrench chip, title, call chain, status badge.
+     *
+     * Rendered for every `tool/call` and re-rendered when its `tool/result`
+     * lands, so a long turn shows visible progress instead of a silent panel.
+     * @param {object} group - entry of `toolGroups`.
+     * @returns {object} element.
+     */
+    function createToolCard(group) {
+      var card = htmlNode('div', 'dsh-ui-toolcard');
+      card.setAttribute('dsh-running', group.running ? 'true' : 'false');
+      if (group.failed) card.setAttribute('dsh-error', 'true');
+      var icon = htmlNode('div', 'dsh-ui-toolcard-icon');
+      icon.textContent = '🔧';
+      card.appendChild(icon);
+      var body = htmlNode('div', 'dsh-ui-toolcard-body');
+      var title = htmlNode('div', 'dsh-ui-toolcard-title');
+      title.textContent = toolTitle(group.names[group.names.length - 1]);
+      body.appendChild(title);
+      var chain = htmlNode('div', 'dsh-ui-toolcard-chain');
+      chain.textContent = toolChainText(group.names);
+      body.appendChild(chain);
+      card.appendChild(body);
+      var badge = htmlNode('div', 'dsh-ui-toolcard-badge');
+      if (group.failed) {
+        badge.textContent = stringFrom('toolFailed', '失败');
+      } else if (group.running) {
+        badge.textContent = stringFrom('toolRunning', '运行中');
+      } else {
+        badge.textContent = stringFrom('toolDone', '完成');
+      }
+      card.appendChild(badge);
+      return card;
+    }
+
+    /**
+     * The trailing 「正在整理结果」 row shown while a run is still going.
+     * @returns {object} element.
+     */
+    function createThinkingRow() {
+      var row = htmlNode('div', 'dsh-ui-thinking');
+      var dots = htmlNode('div', 'dsh-ui-thinking-dots');
+      dots.appendChild(htmlNode('i'));
+      dots.appendChild(htmlNode('i'));
+      dots.appendChild(htmlNode('i'));
+      row.appendChild(dots);
+      var label = htmlNode('div', 'dsh-ui-thinking-label');
+      label.textContent = stringFrom('thinking', '正在整理结果');
+      row.appendChild(label);
+      return row;
+    }
+
+    /**
+     * Record one `tool/call` as a card. Calls of the same step share one card
+     * (a step may issue several tools); a new step appends a new card.
+     * @param {object} data - the event's `data`.
+     * @returns {void}
+     */
+    function appendToolCall(data) {
+      var name = typeof data.name === 'string' && data.name !== '' ? data.name : 'tool';
+      var last = toolGroups.length > 0 ? toolGroups[toolGroups.length - 1] : null;
+      if (last !== null && last.running && last.step === data.step) {
+        last.names.push(name);
+      } else {
+        toolGroups.push({
+          names: [name], running: true, failed: false, step: data.step, node: null,
+        });
+      }
+      // One redraw keeps cards, the live hint and scroll position in sync.
+      renderAllMessages();
+    }
+
+    /**
+     * Settle the card whose call this result answers.
+     * @param {object} data - the `tool/result` event's `data`.
+     * @returns {void}
+     */
+    function settleToolCall(data) {
+      var message = data && data.message && typeof data.message === 'object'
+        ? data.message
+        : {};
+      var failed = message.isError === true;
+      for (var i = toolGroups.length - 1; i >= 0; i--) {
+        if (!toolGroups[i].running) continue;
+        toolGroups[i].running = false;
+        toolGroups[i].failed = failed;
+        break;
+      }
+      renderAllMessages();
+    }
+
+    /** Drop every tool card (new run, session switch). */
+    function clearToolGroups() {
+      toolGroups = [];
+    }
+
     /** Render one bubble's contents from the model. */
     function populateBubble(bubble, message) {
       if (message.role === 'user') {
@@ -3736,11 +4015,21 @@
         messageNodes.push(createBubble(messages[i]));
         area.appendChild(messageNodes[i]);
       }
+      // Tool activity cards, in call order, after the transcript. They are
+      // rebuilt from `toolGroups` on every redraw (a streaming delta redraws
+      // only its own bubble, so this is not on the hot path).
+      for (var t = 0; t < toolGroups.length; t++) {
+        area.appendChild(createToolCard(toolGroups[t]));
+      }
+      // A live run always shows a moving hint, so a long tool sequence never
+      // looks like a frozen panel.
+      if (running) area.appendChild(createThinkingRow());
       for (var j = 0; j < approvals.length; j++) {
         area.appendChild(approvals[j].node);
       }
 
-      var hasContent = messages.length > 0 || approvals.length > 0;
+      var hasContent = messages.length > 0 || approvals.length > 0
+        || toolGroups.length > 0;
       if (!hasContent) area.appendChild(emptyEl);
       updateEmpty(hasContent);
       updateHeading();
@@ -4096,6 +4385,7 @@
       messages = [];
       messageNodes = [];
       approvals = [];
+      clearToolGroups();
       updateHeading();
       renderAllMessages();
 
@@ -4335,7 +4625,10 @@
       modelFailure = '';
       turnStartedForThisRun = false;
       stopRequested = false;
+      clearToolGroups();
       running = true;
+      // Redraw so the previous run's cards leave the DOM immediately.
+      renderAllMessages();
       updateComposerState();
 
       try {
@@ -4890,8 +5183,9 @@
           removed = true;
         }
       }
-      if (removed) renderAllMessages();
-      updateComposerState();
+      // The run is fully settled: drop the live hint and leave every card in
+      // its final state. (Cards themselves stay until the next run.)
+      renderAllMessages();
       if (failedRun) {
         if (modelFailure !== '') {
           setStatus(formatFrom('modelFailed',
@@ -4903,15 +5197,12 @@
       // The run is fully settled; the next send starts from a clean slate.
       turnStartedForThisRun = false;
       stopRequested = false;
+      updateComposerState();
     }
 
-    /**
-    }
 
     /** Event types that legitimately produce no display row. */
     var SILENT_EVENT_TYPES = {
-      'tool/call': true,
-      'tool/result': true,
       'turn/start': true,
       'turn/end': true,
       'assistant/attempt': true,
@@ -4938,6 +5229,14 @@
         // The Host really began a turn: a later `running: false` is a genuine
         // terminal, not the follow-subscription baseline.
         turnStartedForThisRun = true;
+        return;
+      }
+      if (event.type === 'tool/call') {
+        appendToolCall(event.data && typeof event.data === 'object' ? event.data : {});
+        return;
+      }
+      if (event.type === 'tool/result') {
+        settleToolCall(event.data && typeof event.data === 'object' ? event.data : {});
         return;
       }
       if (event.type === 'llm/retry' || event.type === 'llm/error') {
