@@ -4126,35 +4126,19 @@
     async function copyTextToClipboard(text) {
       var value = typeof text === 'string' ? text : '';
       if (value === '') return false;
+      // XPCOM first: navigator.clipboard is unavailable in Zotero chrome and
+      // silently rejects, so trying it first used to make the button look dead.
+      if (writeClipboardSync(value)) return true;
       var nav = win && win.navigator ? win.navigator : null;
       if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
         try {
           await nav.clipboard.writeText(value);
           return true;
         } catch (_error) {
-          // fall through to the XPCOM path
+          return false;
         }
       }
-      var api = xpcom();
-      if (api === null) return false;
-      try {
-        var Cc = api.Cc;
-        var Ci = api.Ci;
-        var transferable = Cc['@mozilla.org/widget/transferable;1']
-          .createInstance(Ci.nsITransferable);
-        if (typeof transferable.init === 'function') transferable.init(null);
-        var str = Cc['@mozilla.org/supports-string;1']
-          .createInstance(Ci.nsISupportsString);
-        str.data = value;
-        transferable.addDataFlavor('text/unicode');
-        transferable.setTransferData('text/unicode', str, value.length * 2);
-        var clipboard = Cc['@mozilla.org/widget/clipboard;1']
-          .getService(Ci.nsIClipboard);
-        clipboard.setData(transferable, null, Ci.nsIClipboard.kGlobalClipboard);
-        return true;
-      } catch (_error) {
-        return false;
-      }
+      return false;
     }
 
     /**
@@ -4210,23 +4194,81 @@
      * @param {object} event - the `copy` DOM event.
      * @returns {void}
      */
-    function handleTranscriptCopy(event) {
-      if (disposed || !event) return;
-      var selection = null;
+    /**
+     * Synchronously write plain text to the system clipboard via XPCOM. Must
+     * run INSIDE the copy event: an async write (navigator.clipboard / a
+     * microtask) loses the event's clipboard permission in Zotero chrome.
+     *
+     * @param {string} value - text to copy.
+     * @returns {boolean} true when the write succeeded.
+     */
+    function writeClipboardSync(value) {
+      if (value === '') return false;
+      var api = xpcom();
+      if (api === null) return false;
       try {
-        selection = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+        var Cc = api.Cc;
+        var Ci = api.Ci;
+        var transferable = Cc['@mozilla.org/widget/transferable;1']
+          .createInstance(Ci.nsITransferable);
+        if (typeof transferable.init === 'function') transferable.init(null);
+        var str = Cc['@mozilla.org/supports-string;1']
+          .createInstance(Ci.nsISupportsString);
+        str.data = value;
+        transferable.addDataFlavor('text/unicode');
+        transferable.setTransferData('text/unicode', str, value.length * 2);
+        var clipboard = Cc['@mozilla.org/widget/clipboard;1']
+          .getService(Ci.nsIClipboard);
+        clipboard.setData(transferable, null, Ci.nsIClipboard.kGlobalClipboard);
+        return true;
       } catch (_error) {
-        selection = null;
+        return false;
       }
-      var text = selection && typeof selection.toString === 'function'
-        ? selection.toString()
-        : '';
-      if (text === '') return; // nothing selected: let the default run
-      if (typeof event.preventDefault === 'function') event.preventDefault();
-      if (event.clipboardData && typeof event.clipboardData.setData === 'function') {
-        try { event.clipboardData.setData('text/plain', text); return; } catch (_error) {}
+    }
+
+    /**
+     * Copy the live transcript selection on mouseup.
+     *
+     * Zotero's chrome default Ctrl+C reused a stale cached selection, and an
+     * async clipboard write inside the `copy` event loses permission. So we
+     * pre-seed the clipboard the moment the user finishes selecting: by the
+     * time they press Ctrl+C the correct text is already there, and the
+     * browser's own copy (which also works) overwrites it with the same text.
+     *
+     * @returns {void}
+     */
+    function copySelectionOnMouseUp() {
+      if (disposed) return;
+      var text = copySelectionText();
+      if (text === '') return; // a click that cleared the selection: leave it
+      writeClipboardSync(text);
+    }
+
+    /**
+     * The current transcript selection as plain text. Prefers the document
+     * selection, then falls back to the window's own selection, since in
+     * Zotero chrome the two can differ.
+     *
+     * @returns {string} selected text, or ''.
+     */
+    function copySelectionText() {
+      var candidates = [];
+      try {
+        if (document && typeof document.getSelection === 'function') {
+          candidates.push(document.getSelection());
+        }
+      } catch (_error) {}
+      try {
+        if (win && typeof win.getSelection === 'function') {
+          candidates.push(win.getSelection());
+        }
+      } catch (_error) {}
+      for (var i = 0; i < candidates.length; i++) {
+        var sel = candidates[i];
+        var text = sel && typeof sel.toString === 'function' ? sel.toString() : '';
+        if (text.trim() !== '') return text;
       }
-      void copyTextToClipboard(text);
+      return '';
     }
 
     /** Re-render a single bubble in place (used for streaming deltas). */
@@ -7119,9 +7161,10 @@
         });
       });
 
-      // Ctrl+C inside the transcript copies the LIVE selection (the browser's
-      // default kept reusing the first copy inside Zotero chrome).
-      listen(messagesEl, 'copy', handleTranscriptCopy);
+      // Selecting text in the transcript pre-seeds the clipboard, so Ctrl+C
+      // (or the browser's own copy) always yields the current selection —
+      // Zotero's chrome otherwise reuses a stale cached selection.
+      listen(messagesEl, 'mouseup', copySelectionOnMouseUp);
       // Ctrl+V with an image or file on the clipboard stages it as a draft
       // attachment (plain text pastes are left to the browser).
       listen(inputEl, 'paste', handlePaste);
