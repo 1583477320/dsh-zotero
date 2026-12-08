@@ -4206,20 +4206,14 @@
       if (value === '') return false;
       var api = xpcom();
       if (api === null) return false;
+      // Exactly what Zotero itself does (xpcom/utilities_internal.js):
+      // nsIClipboardHelper.copyString is the one supported way to put a string
+      // on the clipboard from chrome. Building an nsITransferable by hand kept
+      // failing silently in this Gecko.
       try {
-        var Cc = api.Cc;
-        var Ci = api.Ci;
-        var transferable = Cc['@mozilla.org/widget/transferable;1']
-          .createInstance(Ci.nsITransferable);
-        if (typeof transferable.init === 'function') transferable.init(null);
-        var str = Cc['@mozilla.org/supports-string;1']
-          .createInstance(Ci.nsISupportsString);
-        str.data = value;
-        transferable.addDataFlavor('text/unicode');
-        transferable.setTransferData('text/unicode', str, value.length * 2);
-        var clipboard = Cc['@mozilla.org/widget/clipboard;1']
-          .getService(Ci.nsIClipboard);
-        clipboard.setData(transferable, null, Ci.nsIClipboard.kGlobalClipboard);
+        api.Cc['@mozilla.org/widget/clipboardhelper;1']
+          .getService(api.Ci.nsIClipboardHelper)
+          .copyString(value);
         return true;
       } catch (_error) {
         return false;
@@ -4227,27 +4221,26 @@
     }
 
     /**
-     * Copy the live transcript selection on mouseup.
+     * Copy handler for the transcript. Zotero's chrome default Ctrl+C reused a
+     * stale cached selection (only the first copy worked). Here we read the
+     * live selection and write it with Zotero's own nsIClipboardHelper
+     * synchronously, then prevent the default so the stale cache is not used.
      *
-     * Zotero's chrome default Ctrl+C reused a stale cached selection, and an
-     * async clipboard write inside the `copy` event loses permission. So we
-     * pre-seed the clipboard the moment the user finishes selecting: by the
-     * time they press Ctrl+C the correct text is already there, and the
-     * browser's own copy (which also works) overwrites it with the same text.
-     *
+     * @param {object} event - the `copy` DOM event.
      * @returns {void}
      */
-    function copySelectionOnMouseUp() {
-      if (disposed) return;
+    function handleTranscriptCopy(event) {
+      if (disposed || !event) return;
       var text = copySelectionText();
-      if (text === '') return; // a click that cleared the selection: leave it
-      writeClipboardSync(text);
+      if (text === '') return; // nothing selected: let the default run
+      if (!writeClipboardSync(text)) return; // write failed: let the default run
+      if (typeof event.preventDefault === 'function') event.preventDefault();
     }
 
     /**
      * The current transcript selection as plain text. Prefers the document
-     * selection, then falls back to the window's own selection, since in
-     * Zotero chrome the two can differ.
+     * selection, then the window's own selection, since in Zotero chrome the
+     * two can differ.
      *
      * @returns {string} selected text, or ''.
      */
@@ -7161,10 +7154,9 @@
         });
       });
 
-      // Selecting text in the transcript pre-seeds the clipboard, so Ctrl+C
-      // (or the browser's own copy) always yields the current selection —
-      // Zotero's chrome otherwise reuses a stale cached selection.
-      listen(messagesEl, 'mouseup', copySelectionOnMouseUp);
+      // Ctrl+C in the transcript copies the LIVE selection with Zotero's own
+      // clipboard helper (the chrome default reused a stale cached selection).
+      listen(messagesEl, 'copy', handleTranscriptCopy);
       // Ctrl+V with an image or file on the clipboard stages it as a draft
       // attachment (plain text pastes are left to the browser).
       listen(inputEl, 'paste', handlePaste);

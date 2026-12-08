@@ -707,33 +707,13 @@ function makeFakeWindow(mode = 'ok') {
     // Minimal XPCOM clipboard so writeClipboardSync() records the text.
     Components: {
       interfaces: {
-        nsITransferable: { name: 'nsITransferable' },
-        nsISupportsString: { name: 'nsISupportsString' },
-        nsIClipboard: { kGlobalClipboard: 1 },
+        nsIClipboardHelper: { name: 'nsIClipboardHelper' },
       },
       classes: {
-        '@mozilla.org/widget/transferable;1': {
-          createInstance() {
-            return {
-              init() {},
-              addDataFlavor() {},
-              setTransferData(kind, str) {
-                win._pendingCopy = str.data;
-              },
-            };
-          },
-        },
-        '@mozilla.org/supports-string;1': {
-          createInstance() {
-            return { data: '' };
-          },
-        },
-        '@mozilla.org/widget/clipboard;1': {
+        '@mozilla.org/widget/clipboardhelper;1': {
           getService() {
             return {
-              setData() {
-                win._clipboard = win._pendingCopy;
-              },
+              copyString(value) { win._clipboard = value; },
             };
           },
         },
@@ -744,28 +724,23 @@ function makeFakeWindow(mode = 'ok') {
   return win;
 }
 
-test('selecting text pre-seeds the clipboard with the LIVE selection', async () => {
-  // Zotero's chrome default Ctrl+C reused a stale cached selection, so the
-  // panel pre-seeds the clipboard on mouseup: each new selection overwrites it
-  // with the text that is highlighted right now.
+test('Ctrl+C on the transcript copies the LIVE selection each time', async () => {
+  // Zotero's chrome default copy reused a stale cached selection; the panel
+  // now writes the live selection via nsIClipboardHelper on each copy.
   const f = setup();
   await f.ui.render();
   await flush();
   const els = f.ui.getElements();
 
+  f.win._clipboard = '';
   f.win._selection = 'first answer';
-  els.messages.dispatch('mouseup', {});
-  assert.equal(f.win._clipboard, 'first answer', 'first selection seeds the clipboard');
+  els.messages.dispatch('copy', { preventDefault() {} });
+  assert.equal(f.win._clipboard, 'first answer', 'first copy works');
 
   f.win._selection = 'second answer';
-  els.messages.dispatch('mouseup', {});
+  els.messages.dispatch('copy', { preventDefault() {} });
   assert.equal(f.win._clipboard, 'second answer',
-    'a new selection overwrites the stale clipboard text');
-
-  // A click that clears the selection must not wipe the clipboard.
-  f.win._selection = '';
-  els.messages.dispatch('mouseup', {});
-  assert.equal(f.win._clipboard, 'second answer', 'empty selection leaves the clipboard alone');
+    'a second selection copies its own text, not the stale one');
 });
 
 
