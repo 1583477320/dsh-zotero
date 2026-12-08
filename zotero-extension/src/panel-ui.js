@@ -4221,10 +4221,7 @@
     }
 
     /**
-     * Copy handler for the transcript. Zotero's chrome default Ctrl+C reused a
-     * stale cached selection (only the first copy worked). Here we read the
-     * live selection and write it with Zotero's own nsIClipboardHelper
-     * synchronously, then prevent the default so the stale cache is not used.
+     * Copy handler for the transcript (DOM `copy`, when it fires).
      *
      * @param {object} event - the `copy` DOM event.
      * @returns {void}
@@ -4232,9 +4229,26 @@
     function handleTranscriptCopy(event) {
       if (disposed || !event) return;
       var text = copySelectionText();
-      if (text === '') return; // nothing selected: let the default run
-      if (!writeClipboardSync(text)) return; // write failed: let the default run
+      if (text === '') return;
+      if (!writeClipboardSync(text)) return;
       if (typeof event.preventDefault === 'function') event.preventDefault();
+    }
+
+    /**
+     * Put the current transcript selection on the clipboard as soon as the user
+     * finishes selecting (on mouseup). Zotero's XUL chrome does not deliver a
+     * DOM `copy` event to an HTML subtree for Ctrl+C — its own `cmd_copy`
+     * command runs first and copies a stale selection. Seeding the clipboard at
+     * selection time means Ctrl+C (whose default also copies) yields the right
+     * text, and a plain paste right after selecting already works.
+     *
+     * @returns {void}
+     */
+    function seedClipboardFromSelection() {
+      if (disposed) return;
+      var text = copySelectionText();
+      if (text === '') return; // a click that cleared it: leave the clipboard
+      writeClipboardSync(text);
     }
 
     /**
@@ -7157,6 +7171,10 @@
       // Ctrl+C in the transcript copies the LIVE selection with Zotero's own
       // clipboard helper (the chrome default reused a stale cached selection).
       listen(messagesEl, 'copy', handleTranscriptCopy);
+      // XUL chrome does not fire that copy event for Ctrl+C, so also seed the
+      // clipboard the moment a selection finishes — Ctrl+C and plain paste then
+      // both yield the current text.
+      listen(messagesEl, 'mouseup', seedClipboardFromSelection);
       // Ctrl+V with an image or file on the clipboard stages it as a draft
       // attachment (plain text pastes are left to the browser).
       listen(inputEl, 'paste', handlePaste);

@@ -724,9 +724,9 @@ function makeFakeWindow(mode = 'ok') {
   return win;
 }
 
-test('Ctrl+C on the transcript copies the LIVE selection each time', async () => {
-  // Zotero's chrome default copy reused a stale cached selection; the panel
-  // now writes the live selection via nsIClipboardHelper on each copy.
+test('selecting text seeds the clipboard, and copy reflects the LIVE selection', async () => {
+  // XUL chrome does not deliver a DOM copy event for Ctrl+C, so the panel seeds
+  // the clipboard on mouseup; the copy handler (when it does fire) writes too.
   const f = setup();
   await f.ui.render();
   await flush();
@@ -734,13 +734,18 @@ test('Ctrl+C on the transcript copies the LIVE selection each time', async () =>
 
   f.win._clipboard = '';
   f.win._selection = 'first answer';
-  els.messages.dispatch('copy', { preventDefault() {} });
-  assert.equal(f.win._clipboard, 'first answer', 'first copy works');
+  els.messages.dispatch('mouseup', {});
+  assert.equal(f.win._clipboard, 'first answer', 'mouseup seeds the clipboard');
 
   f.win._selection = 'second answer';
-  els.messages.dispatch('copy', { preventDefault() {} });
+  els.messages.dispatch('mouseup', {});
   assert.equal(f.win._clipboard, 'second answer',
-    'a second selection copies its own text, not the stale one');
+    'a new selection overwrites the stale clipboard text');
+
+  // The copy path also writes the live selection.
+  f.win._selection = 'third answer';
+  els.messages.dispatch('copy', { preventDefault() {} });
+  assert.equal(f.win._clipboard, 'third answer');
 });
 
 
