@@ -1599,6 +1599,9 @@
     '  color: var(--blue); border-color: var(--blue);',
     '  animation: dsh-ui-pulse 1.4s ease-in-out infinite;',
     '}',
+    // Static on purpose: the avatar row sits right next to the text the user
+    // is reading, so it must not animate. The pulsing 运行中 badge on the
+    // cards above already signals liveness.
     '.dsh-ui-thinking {',
     '  align-self: flex-start; margin: 0 0 10px 37px;',
     '  display: flex; align-items: center; gap: 7px;',
@@ -1609,18 +1612,11 @@
     '}',
     '.dsh-ui-thinking-dots i {',
     '  width: 5px; height: 5px; border-radius: 50%;',
-    '  background-color: var(--blue);',
-    '  animation: dsh-ui-bounce 1.1s ease-in-out infinite;',
+    '  background-color: var(--muted); opacity: 0.55;',
     '}',
-    '.dsh-ui-thinking-dots i:nth-child(2) { animation-delay: 0.15s; }',
-    '.dsh-ui-thinking-dots i:nth-child(3) { animation-delay: 0.3s; }',
     '@keyframes dsh-ui-pulse {',
     '  0%, 100% { opacity: 1; }',
     '  50% { opacity: 0.45; }',
-    '}',
-    '@keyframes dsh-ui-bounce {',
-    '  0%, 80%, 100% { transform: translateY(0); opacity: 0.5; }',
-    '  40% { transform: translateY(-3px); opacity: 1; }',
     '}',
     // -- assistant markdown --------------------------------------------------
     '.dsh-ui-bubble-assistant .md-p { margin: 0 0 6px 0; }',
@@ -3906,7 +3902,10 @@
         last.names.push(name);
       } else {
         toolGroups.push({
-          names: [name], running: true, failed: false, step: data.step, node: null,
+          names: [name], running: true, failed: false, step: data.step,
+          // Snapshot of the transcript length: the answer this step produces
+          // will land at this index, so the card renders just above it.
+          afterIndex: messages.length,
         });
       }
       // One redraw keeps cards, the live hint and scroll position in sync.
@@ -4015,11 +4014,19 @@
         messageNodes.push(createBubble(messages[i]));
         area.appendChild(messageNodes[i]);
       }
-      // Tool activity cards, in call order, after the transcript. They are
-      // rebuilt from `toolGroups` on every redraw (a streaming delta redraws
-      // only its own bubble, so this is not on the hot path).
+      // Tool activity cards, in call order. They are rebuilt from `toolGroups`
+      // on every redraw (a streaming delta redraws only its own bubble, so this
+      // is not on the hot path).
       for (var t = 0; t < toolGroups.length; t++) {
-        area.appendChild(createToolCard(toolGroups[t]));
+        var card = createToolCard(toolGroups[t]);
+        // Place each card ABOVE the answer it produced: `afterIndex` is the
+        // message count when the step started, so the card belongs right
+        // before that message. Reading order then matches the actual sequence
+        // (question → tools → answer) instead of piling every card at the
+        // bottom, after the answer the user is trying to read.
+        var before = messageNodes[toolGroups[t].afterIndex];
+        if (before !== undefined) area.insertBefore(card, before);
+        else area.appendChild(card);
       }
       // A live run always shows a moving hint, so a long tool sequence never
       // looks like a frozen panel.

@@ -113,6 +113,24 @@ class FakeNode {
     return child;
   }
 
+  /**
+   * Insert `child` before `reference` (append when the reference is missing).
+   * The panel places tool-activity cards ABOVE the answer they produced, so
+   * the fake has to model real ordering rather than only appending.
+   */
+  insertBefore(child, reference) {
+    if (!child) return child;
+    if (reference === null || reference === undefined) return this.appendChild(child);
+    const at = this.children.indexOf(reference);
+    if (at === -1) return this.appendChild(child);
+    if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.splice(at, 0, child);
+    return child;
+  }
+
   replaceChildren(...nodes) {
     for (const child of [...this.children]) this.removeChild(child);
     for (const node of nodes) this.appendChild(node);
@@ -273,6 +291,24 @@ class FakeElement extends FakeNode {
       this.children.splice(index, 1);
       child.parentNode = null;
     }
+    return child;
+  }
+
+  /**
+   * Insert `child` before `reference` (append when the reference is missing).
+   * The panel places tool-activity cards ABOVE the answer they produced, so
+   * the fake has to model real ordering rather than only appending.
+   */
+  insertBefore(child, reference) {
+    if (!child) return child;
+    if (reference === null || reference === undefined) return this.appendChild(child);
+    const at = this.children.indexOf(reference);
+    if (at === -1) return this.appendChild(child);
+    if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.splice(at, 0, child);
     return child;
   }
 
@@ -1681,6 +1717,66 @@ test('a tool-calling turn shows a live card per step and a moving hint', async (
   assert.equal(findByClass(els.messages, 'dsh-ui-thinking').length, 0,
     'no live hint after the turn ends');
   assert.equal(els.send.getAttribute('dsh-stop'), null);
+});
+
+test('tool cards render ABOVE the answer they produced, not after it', async () => {
+  // Reading order must match the real sequence (question → tools → answer).
+  // Cards used to be appended after the whole transcript, which pushed them
+  // below the answer the user was trying to read.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  els.input.value = 'what is selected';
+  els.send.dispatch('command');
+  await flush();
+
+  // Step 1 calls a tool...
+  f.panelClient.emit({
+    rpcId: 'o1',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/call', seq: 2, time: 2,
+        data: { turn: 1, step: 1, callId: 'k1', name: 'zotero_get_selected', arguments: '{}' },
+      },
+    },
+  });
+  await flush();
+
+  // ...and the step's answer arrives afterwards.
+  f.panelClient.emit({
+    rpcId: 'o2',
+    method: 'session/event',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'assistant/message', seq: 3, time: 3,
+        data: {
+          turn: 1, step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: '这篇论文讲的是多目标优化。' }] },
+        },
+      },
+    },
+  });
+  await flush();
+
+  const cards = findByClass(els.messages, 'dsh-ui-toolcard');
+  const answers = findByClass(els.messages, 'dsh-ui-bubble-assistant');
+  assert.equal(cards.length, 1, 'the card exists');
+  assert.equal(answers.length, 1, 'the answer exists');
+
+  // Compare DOM position: the card must come before the answer bubble.
+  const children = els.messages.children;
+  const cardAt = Array.prototype.indexOf.call(children, cards[0]);
+  const answerAt = Array.prototype.indexOf.call(children, answers[0]);
+  assert.ok(cardAt !== -1 && answerAt !== -1, 'both nodes are direct children');
+  assert.ok(cardAt < answerAt,
+    `the activity card (index ${cardAt}) precedes the answer (index ${answerAt})`);
 });
 
 test('an unknown tool name is still shown (never invisible)', async () => {
