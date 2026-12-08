@@ -694,8 +694,51 @@ function makeFakeWindow(mode = 'ok') {
       });
     }
   }
-  return { Image: FakeImage, FileReader: FakeFileReader, navigator: { clipboard: { writeText: async (t) => { makeFakeWindow.copied.push(t) } } } };
+  const win = {
+    Image: FakeImage,
+    FileReader: FakeFileReader,
+    navigator: { clipboard: { writeText: async (t) => { makeFakeWindow.copied.push(t) } } },
+    // A test can set `win._selection` to a string to simulate a live drag
+    // selection; getSelection() reflects it.
+    getSelection() {
+      const value = win._selection === undefined ? '' : String(win._selection);
+      return { toString() { return value; } };
+    },
+  };
+  makeFakeWindow.copied = makeFakeWindow.copied || [];
+  return win;
 }
+
+test('Ctrl+C on the transcript copies the LIVE selection, not a stale one', async () => {
+  // Inside Zotero chrome the default copy kept pasting the FIRST reply: the
+  // panel now writes window.getSelection() itself on every copy, so a second
+  // selection copies the second text.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const els = f.ui.getElements();
+
+  let set = null;
+  let prevented = 0;
+  // First copy: selection is "first reply".
+  f.win._selection = 'first answer';
+  els.messages.dispatch('copy', {
+    clipboardData: { setData(kind, value) { set = value; } },
+    preventDefault() { prevented += 1; },
+  });
+  assert.equal(set, 'first answer');
+  assert.equal(prevented, 1, 'the default copy is replaced');
+
+  // Second copy: selection changed to "second reply".
+  f.win._selection = 'second answer';
+  els.messages.dispatch('copy', {
+    clipboardData: { setData(kind, value) { set = value; } },
+    preventDefault() { prevented += 1; },
+  });
+  assert.equal(set, 'second answer', 'the second copy reflects the new selection');
+});
+
+
 
 /**
  * A `File`-shaped record for DataTransfer stubs.

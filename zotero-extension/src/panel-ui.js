@@ -4197,6 +4197,38 @@
       return button;
     }
 
+    /**
+     * Copy handler for the transcript: replaces the clipboard with the LIVE
+     * selection text.
+     *
+     * Inside Zotero's chrome, Ctrl+C on a selection under the panel kept
+     * pasting the FIRST copied reply — the browser's default copy reused a
+     * stale cached selection instead of the current one. Reading
+     * `window.getSelection()` here and writing it ourselves makes every copy
+     * reflect what is highlighted right now.
+     *
+     * @param {object} event - the `copy` DOM event.
+     * @returns {void}
+     */
+    function handleTranscriptCopy(event) {
+      if (disposed || !event) return;
+      var selection = null;
+      try {
+        selection = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+      } catch (_error) {
+        selection = null;
+      }
+      var text = selection && typeof selection.toString === 'function'
+        ? selection.toString()
+        : '';
+      if (text === '') return; // nothing selected: let the default run
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (event.clipboardData && typeof event.clipboardData.setData === 'function') {
+        try { event.clipboardData.setData('text/plain', text); return; } catch (_error) {}
+      }
+      void copyTextToClipboard(text);
+    }
+
     /** Re-render a single bubble in place (used for streaming deltas). */
     function rerenderBubble(index) {
       var node = messageNodes[index];
@@ -7087,6 +7119,9 @@
         });
       });
 
+      // Ctrl+C inside the transcript copies the LIVE selection (the browser's
+      // default kept reusing the first copy inside Zotero chrome).
+      listen(messagesEl, 'copy', handleTranscriptCopy);
       // Ctrl+V with an image or file on the clipboard stages it as a draft
       // attachment (plain text pastes are left to the browser).
       listen(inputEl, 'paste', handlePaste);
