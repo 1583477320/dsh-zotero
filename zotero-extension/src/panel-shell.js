@@ -1074,6 +1074,8 @@
     '.dsh-zotero-panel-body {',
     // No padding: the chat UI paints its own dsh canvas edge-to-edge.
     '  padding: 0;',
+    // Text must be selectable inside Zotero's XUL chrome (default is none).
+    '  -moz-user-select: text; user-select: text; cursor: auto;',
     // The body is the positioning + clipping box for the chat UI. `.dsh-ui-root`
     // is absolutely positioned inside it, so the transcript's preferred size
     // never leaks into the XUL box (that leak widened the panel and pushed the

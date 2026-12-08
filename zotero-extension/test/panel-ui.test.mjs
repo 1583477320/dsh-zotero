@@ -3049,6 +3049,24 @@ test('STRINGS zh and en differ, and stringsForLocale maps locales as documented'
   assert.equal(uiModule.stringsForLocale(null), en);
 });
 
+test('transcript text is selectable so it can be copied by mouse', async () => {
+  // Inside Zotero's XUL chrome nothing is selectable by default; without an
+  // explicit user-select rule, dragging across an answer selects nothing and
+  // Ctrl+C copies nothing.
+  const f = setup();
+  await f.ui.render();
+  await flush();
+  const style = f.document.getElementById(f.uiModule.STYLE_ID);
+  const css = String(style.textContent || '');
+  assert.match(css, /\.dsh-ui-messages\s*\{[^}]*user-select:\s*text/s,
+    'the transcript enables text selection');
+  assert.match(css, /\.dsh-ui-bubble[^{]*\{[^}]*user-select:\s*text/s,
+    'bubbles are explicitly selectable');
+  // Controls must NOT be selectable, or dragging a reply picks up their labels.
+  assert.match(css, /\.dsh-ui-bubble-tools[^{]*\{[^}]*user-select:\s*none/s,
+    'the tool/copy row stays non-selectable');
+});
+
 test('injected stylesheet caps intrinsic widths so long content cannot widen the panel', async () => {
   const f = setup();
   await f.ui.render();

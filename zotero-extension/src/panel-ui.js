@@ -1486,6 +1486,21 @@
     '  display: flex; flex-direction: column;',
     '  background-color: var(--canvas);',
     '  padding: 16px 12px 20px 12px; box-sizing: border-box;',
+    // Inside Zotero's XUL chrome text is not selectable by default. Without
+    // this, dragging across an answer selected nothing and Ctrl+C copied
+    // nothing — so users could not copy text by mouse, only via the button.
+    '  -moz-user-select: text; user-select: text; cursor: auto;',
+    '}',
+    // The transcript's text surfaces are explicitly selectable; only the small
+    // controls (buttons, chips, splitter) stay non-selectable so a drag across
+    // them does not pick up stray labels.
+    '.dsh-ui-bubble, .dsh-ui-bubble * {',
+    '  -moz-user-select: text; user-select: text;',
+    '}',
+    '.dsh-ui-bubble-tools, .dsh-ui-bubble-tools *,',
+    '.dsh-ui-toolcard, .dsh-ui-toolcard *,',
+    '.dsh-ui-thinking, .dsh-ui-thinking * {',
+    '  -moz-user-select: none; user-select: none;',
     '}',
     // Everything except the transcript is fixed chrome: it must keep its
     // natural height. `.dsh-ui-composer` clips (overflow: hidden), so as a
